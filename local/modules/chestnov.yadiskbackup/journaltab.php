@@ -12,7 +12,8 @@ $last = $page['pages'];
 $numbers = array_unique([1, ...range(max(1, $current - 2), min($last, $current + 2)), $last]);
 ?>
 <input type="hidden" name="journal_page" value="<?= $page['number'] ?>">
-<p>Всего записей: <?= $page['total'] ?>
+<p class="chestnov-journal-toolbar">
+    <span>Всего записей: <?= $page['total'] ?></span>
     <button type="button" class="adm-btn" data-journal-clear <?= $page['total'] ? '' : 'disabled' ?>>Очистить журнал</button>
 </p>
 <?php if (!$config['logging']): ?>

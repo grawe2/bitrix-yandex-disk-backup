@@ -213,6 +213,13 @@ $upload = UploadJob::view(UploadJob::read(), $active);
 $health = UploadJob::health($config);
 ?>
 <style>
+.chestnov-journal-toolbar {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 8px;
+}
+.chestnov-journal-toolbar [data-journal-clear] { margin-inline-start: auto; }
 .chestnov-journal-pager {
     display: flex;
     align-items: center;
