@@ -39,6 +39,28 @@ namespace Bitrix\Main {
         public function unRegisterEventHandler($from, $event, $id, $class, $method) { unset(self::$events[$event]); }
     }
 }
+namespace Bitrix\Main\Diag {
+    class EventLogger {
+        public static array $rows = [];
+        public function __construct(private string $module, private string $event, private \Closure $fields) {}
+        public function log($level, $message) {
+            self::$rows[] = ($this->fields)([], $message) + ['MODULE_ID' => $this->module, 'AUDIT_TYPE_ID' => $this->event,
+                'TIMESTAMP_X' => '30.11.2026 12:00:00', 'SEVERITY' => strtoupper($level)];
+        }
+    }
+}
+namespace Bitrix\Main\EventLog\Internal {
+    class EventLogTable {
+        public function __construct(private array $rows) {}
+        public static function getList(array $query) {
+            $rows = array_filter(\Bitrix\Main\Diag\EventLogger::$rows, static fn($r) =>
+                $r['MODULE_ID'] === $query['filter']['=MODULE_ID'] && $r['AUDIT_TYPE_ID'] === $query['filter']['=AUDIT_TYPE_ID']);
+            return new self(array_slice(array_reverse($rows), 0, $query['limit']));
+        }
+        public function fetchAll() { return $this->rows; }
+        public function fetch() { return reset($this->rows); }
+    }
+}
 namespace Bitrix\Main\Localization {
     class Loc {
         private static array $messages = [];
@@ -94,7 +116,7 @@ namespace {
     }
 
     $moduleDir = dirname(__DIR__) . '/local/modules/chestnov.yadiskbackup';
-    foreach (['disk', 'backups', 'settings', 'transfer', 'agent'] as $name) { require "$moduleDir/lib/$name.php"; }
+    foreach (['disk', 'backups', 'settings', 'transfer', 'journal', 'agent'] as $name) { require "$moduleDir/lib/$name.php"; }
 
     class MemoryDisk extends Disk {
         public array $nodes = [];
@@ -187,6 +209,24 @@ namespace {
         check(str_contains($html, 'Модуль выключен') && str_contains($html, 'formnovalidate disabled'), 'inactive module refuses manual submission');
         optionsPage($moduleDir, $toggle + ['active' => 'Y']);
         check(Agent::isActive() && count(CAgent::$rows) === 1, 'reactivation reuses the registered agent');
+
+        $journal = \Chestnov\YaDiskBackup\Journal::class;
+        $probe = ['chestnov_action' => 'probe', 'folder' => '..', 'valid_session' => true];
+        optionsPage($moduleDir, $probe + ['logging' => 'Y']);
+        check(!Settings::read()['logging'] && !$journal::recent(), 'an unsaved checkbox cannot enable logging');
+        optionsPage($moduleDir, $form + ['logging' => 'Y', 'valid_session' => true]);
+        optionsPage($moduleDir, $probe);
+        $rows = $journal::recent();
+        check(count($rows) === 2 && $rows[0]['ITEM_ID'] === 'Проверка подключения' && $rows[0]['SEVERITY'] === 'ERROR'
+            && !str_contains(serialize($rows), $token), 'enabled journal records failed probes without credentials');
+        Agent::run();
+        optionsPage($moduleDir, ['chestnov_action' => 'send', 'valid_session' => true]);
+        $rows = $journal::recent();
+        check($rows[0]['ITEM_ID'] === 'Ручная выгрузка' && $rows[1]['ITEM_ID'] === 'Агент', 'journal distinguishes agent and manual operations');
+        optionsPage($moduleDir, $form + ['valid_session' => true]);
+        $html = optionsPage($moduleDir, $probe);
+        check(!Settings::read()['logging'] && $journal::recent() === $rows && str_contains($html, 'Ведение журнала выключено'),
+            'disabling the journal stops new entries and preserves history');
 
         $base = 'example.ru_20261130_020000_full_abc.tar.gz';
         $handle = fopen("$dir/$base", 'w+b');

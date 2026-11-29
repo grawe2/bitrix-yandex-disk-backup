@@ -47,7 +47,7 @@ final class Agent
         $settings = Settings::read();
         $GLOBALS['pPERIOD'] = $settings['interval'] * 60;
         if ($settings['secret'] !== '') {
-            [$done] = self::execute($settings);
+            [$done] = self::execute($settings, 'Агент');
             if (!$done) {
                 $GLOBALS['pPERIOD'] = 15;
             }
@@ -55,13 +55,14 @@ final class Agent
         return self::CALLBACK;
     }
 
-    public static function execute(array $settings): array
+    public static function execute(array $settings, string $source = 'Ручная выгрузка'): array
     {
         if (!self::isActive()) {
             return [true, 'Модуль выключен. Для выгрузки активируйте модуль и сохраните настройки.'];
         }
         $db = Application::getConnection();
         if (!$db->lock(Settings::ID, 0)) {
+            Journal::record($source, 'Выгрузка уже выполняется.');
             return [true, 'Выгрузка уже выполняется.'];
         }
         try {
@@ -73,21 +74,22 @@ final class Agent
                 $owner = bin2hex(random_bytes(16));
                 Option::set(Settings::ID, 'owner', $owner);
             }
-            self::status('Проверяется копия ' . $copy['parts'][0]['name']);
+            self::status($source, 'Проверяется копия ' . $copy['parts'][0]['name']);
             $result = (new Transfer($disk, $owner))->step($root, Backups::directory(), $copy, $settings['unlimited'] ? null : $settings['keep']);
-            self::status($result[1]);
+            self::status($source, $result[1]);
             return $result;
         } catch (Throwable $e) {
             $message = $e instanceof RuntimeException ? $e->getMessage() : 'Внутренняя ошибка. Проверьте журнал сервера и настройки модуля.';
-            self::status('Ошибка. ' . $message);
+            self::status($source, 'Ошибка. ' . $message, true);
             return [true, 'Ошибка. ' . $message];
         } finally {
             $db->unlock(Settings::ID);
         }
     }
 
-    private static function status(string $message): void
+    private static function status(string $source, string $message, bool $error = false): void
     {
         Option::set(Settings::ID, 'status', date('d.m.Y H:i:s') . ' — ' . $message);
+        Journal::record($source, $message, $error);
     }
 }

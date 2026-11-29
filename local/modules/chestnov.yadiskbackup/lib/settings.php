@@ -15,7 +15,7 @@ final class Settings
 
     public static function read(): array
     {
-        $defaults = ['active' => false, 'folder' => Option::get('main', 'server_name', ''), 'interval' => 60, 'keep' => 3, 'unlimited' => false, 'secret' => ''];
+        $defaults = ['active' => false, 'logging' => false, 'folder' => Option::get('main', 'server_name', ''), 'interval' => 60, 'keep' => 3, 'unlimited' => false, 'secret' => ''];
         $stored = Option::get(self::ID, 'settings', '');
         return $stored === '' ? $defaults : json_decode($stored, true, 512, JSON_THROW_ON_ERROR) + $defaults;
     }

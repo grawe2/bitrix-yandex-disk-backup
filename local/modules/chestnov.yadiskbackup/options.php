@@ -7,6 +7,7 @@ use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\YaDiskBackup\Agent;
 use Chestnov\YaDiskBackup\Disk;
+use Chestnov\YaDiskBackup\Journal;
 use Chestnov\YaDiskBackup\Settings;
 
 if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['USER']->IsAdmin()) {
@@ -23,6 +24,7 @@ $active = Agent::isActive();
 $displayActive = $active;
 $notice = '';
 $noticeIsError = false;
+$action = null;
 $escape = static fn(mixed $s): string => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
     try {
@@ -38,6 +40,7 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
             }
         } elseif (in_array($action, ['save', 'probe'], true)) {
             $displayActive = $request->getPost('active') === 'Y';
+            $display['logging'] = $request->getPost('logging') === 'Y';
             $display['folder'] = Settings::folder((string)$request->getPost('folder'));
             $newToken = trim((string)$request->getPost('token'));
             if ($newToken !== '') {
@@ -48,6 +51,7 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
             $display['unlimited'] = $request->getPost('unlimited') === 'Y';
             if ($action === 'probe') {
                 (new Disk(Settings::token($display)))->probe('/' . $display['folder']);
+                Journal::record('Проверка подключения', 'Диск подтвердил запись и удаление тестового файла.');
                 $notice = 'Подключение работает. Запись в папку разрешена. Данные формы ещё не сохранены.';
             } else {
                 $display['interval'] = filter_var($display['interval'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 35791394]]);
@@ -68,6 +72,7 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
                 }
                 $active = $displayActive;
                 $config = $display;
+                Journal::record('Настройки', 'Настройки модуля сохранены.');
                 $notice = 'Настройки сохранены.';
                 if ($active && $display['secret'] === '') {
                     $notice .= ' Для выгрузки укажите токен Яндекс Диска.';
@@ -77,10 +82,14 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
     } catch (Throwable $e) {
         $noticeIsError = true;
         $notice = $e instanceof RuntimeException || $e instanceof InvalidArgumentException ? $e->getMessage() : 'Не удалось выполнить операцию.';
+        if ($action === 'probe') {
+            Journal::record('Проверка подключения', $notice, true);
+        }
     }
 }
 $tabs = new CAdminTabControl('chestnovBackupTabs', [
     ['DIV' => 'chestnov_backup_options', 'TAB' => 'Настройки', 'TITLE' => 'Резервные копии на Яндекс Диске'],
+    ['DIV' => 'chestnov_backup_journal', 'TAB' => 'Журнал', 'TITLE' => 'Журнал операций'],
 ]);
 ?>
 <form method="post" id="chestnov-backup-settings">
@@ -89,6 +98,10 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
     <tr>
         <td width="40%"><label for="chestnov-active">Активировать модуль</label></td>
         <td width="60%"><input id="chestnov-active" type="checkbox" name="active" value="Y" <?= $displayActive ? 'checked' : '' ?>></td>
+    </tr>
+    <tr>
+        <td><label for="chestnov-logging">Вести журнал</label></td>
+        <td><input id="chestnov-logging" type="checkbox" name="logging" value="Y" <?= $display['logging'] ? 'checked' : '' ?>></td>
     </tr>
     <tr class="heading"><td colspan="2">Подключение к Яндекс Диску</td></tr>
     <tr>
@@ -129,6 +142,34 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
         <td></td>
         <td><button class="adm-btn" type="submit" name="chestnov_action" value="send" formnovalidate <?= $active ? '' : 'disabled' ?>>Выгрузить последнюю копию</button></td>
     </tr>
+    <?php $tabs->BeginNextTab(); ?>
+    <tr><td colspan="2"><div id="chestnov-journal-entries">
+        <?php $entries = Journal::recent(); ?>
+        <?php if (!$config['logging']): ?>
+            <p>Ведение журнала выключено. Чтобы записывать новые события, отметьте «Вести журнал» в настройках и нажмите «Сохранить».</p>
+        <?php endif ?>
+        <?php if ($entries): ?>
+            <table class="adm-list-table" aria-label="Последние 100 событий модуля">
+                <thead><tr class="adm-list-table-header">
+                    <?php foreach (['Дата и время', 'Операция', 'Уровень', 'Сообщение'] as $heading): ?>
+                        <th scope="col" class="adm-list-table-cell"><div class="adm-list-table-cell-inner"><?= $heading ?></div></th>
+                    <?php endforeach ?>
+                </tr></thead>
+                <tbody>
+                <?php foreach ($entries as $entry): ?>
+                    <tr class="adm-list-table-row">
+                        <td class="adm-list-table-cell"><?= $escape($entry['TIMESTAMP_X']) ?></td>
+                        <td class="adm-list-table-cell"><?= $escape($entry['ITEM_ID']) ?></td>
+                        <td class="adm-list-table-cell"><?= $entry['SEVERITY'] === 'ERROR' ? 'Ошибка' : 'Информация' ?></td>
+                        <td class="adm-list-table-cell"><?= $escape($entry['DESCRIPTION']) ?></td>
+                    </tr>
+                <?php endforeach ?>
+                </tbody>
+            </table>
+        <?php elseif ($config['logging']): ?>
+            <p>Записей пока нет.</p>
+        <?php endif ?>
+    </div></td></tr>
     <?php $tabs->Buttons(); ?>
     <button type="submit" name="chestnov_action" value="save" class="adm-btn adm-btn-save">Сохранить</button>
     <?php $tabs->End(); ?>
@@ -158,6 +199,10 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
             const response = await fetch(this.action || location.href, {method: 'POST', body});
             const page = new DOMParser().parseFromString(await response.text(), 'text/html');
             const result = page.getElementById('chestnov-backup-notice');
+            const updatedJournal = page.getElementById('chestnov-journal-entries');
+            if (response.ok && updatedJournal) {
+                document.getElementById('chestnov-journal-entries').replaceChildren(...updatedJournal.childNodes);
+            }
             notice.classList.toggle('adm-info-message-red', !response.ok || !result || result.classList.contains('adm-info-message-red'));
             notice.textContent = response.ok && result ? result.textContent : 'Проверка не завершена. Обновите страницу и проверьте авторизацию.';
         } catch {
