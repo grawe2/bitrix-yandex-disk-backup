@@ -109,6 +109,23 @@ $notice = '';
 $noticeIsError = false;
 $action = null;
 $escape = static fn(mixed $s): string => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
+if ($request->isPost() && $request->getPost('chestnov_journal') === 'page') {
+    $GLOBALS['APPLICATION']->RestartBuffer();
+    if (!check_bitrix_sessid()) {
+        $payload = ['error' => 'Сессия истекла. Обновите страницу.'];
+    } else {
+        ob_start();
+        try {
+            require __DIR__ . '/journaltab.php';
+            $payload = ['html' => ob_get_contents()];
+        } finally {
+            ob_end_clean();
+        }
+    }
+    $response = new Json($payload);
+    $response->addHeader('Cache-Control', 'no-store');
+    Application::getInstance()->end(0, $response);
+}
 if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
     try {
         if (!check_bitrix_sessid()) {
@@ -238,32 +255,8 @@ $upload = UploadJob::view(UploadJob::read(), $active);
     </tr>
     <?php $tabs->BeginNextTab(); ?>
     <tr><td colspan="2"><div id="chestnov-journal-entries">
-        <?php $entries = Journal::recent(); ?>
-        <?php if (!$config['logging']): ?>
-            <p>Ведение журнала выключено. Чтобы записывать новые события, отметьте «Вести журнал» в настройках и нажмите «Сохранить».</p>
-        <?php endif ?>
-        <?php if ($entries): ?>
-            <table class="adm-list-table" aria-label="Последние 100 событий модуля">
-                <thead><tr class="adm-list-table-header">
-                    <?php foreach (['Дата и время', 'Операция', 'Уровень', 'Сообщение'] as $heading): ?>
-                        <th scope="col" class="adm-list-table-cell"><div class="adm-list-table-cell-inner"><?= $heading ?></div></th>
-                    <?php endforeach ?>
-                </tr></thead>
-                <tbody>
-                <?php foreach ($entries as $entry): ?>
-                    <tr class="adm-list-table-row">
-                        <td class="adm-list-table-cell"><?= $escape($entry['TIMESTAMP_X']) ?></td>
-                        <td class="adm-list-table-cell"><?= $escape($entry['ITEM_ID']) ?></td>
-                        <td class="adm-list-table-cell"><?= $entry['SEVERITY'] === 'ERROR' ? 'Ошибка' : 'Информация' ?></td>
-                        <td class="adm-list-table-cell"><?= $escape($entry['DESCRIPTION']) ?></td>
-                    </tr>
-                <?php endforeach ?>
-                </tbody>
-            </table>
-        <?php elseif ($config['logging']): ?>
-            <p>Записей пока нет.</p>
-        <?php endif ?>
-    </div></td></tr>
+        <?php require __DIR__ . '/journaltab.php'; ?>
+    </div><div id="chestnov-journal-status" role="status"></div></td></tr>
     <?php $tabs->BeginNextTab(); ?>
     <tr><td colspan="2"><?php require __DIR__ . '/cloudtab.php'; ?></td></tr>
     <?php $tabs->Buttons(); ?>
@@ -273,6 +266,34 @@ $upload = UploadJob::view(UploadJob::read(), $active);
 <script>
 (() => {
     const backupForm = document.getElementById('chestnov-backup-settings');
+    const journal = document.getElementById('chestnov-journal-entries');
+    const journalStatus = document.getElementById('chestnov-journal-status');
+    let journalRevision = 0;
+    async function loadJournal(page) {
+        const revision = ++journalRevision;
+        const size = backupForm.elements.journal_size;
+        const body = new URLSearchParams({chestnov_journal: 'page', journal_page: page, journal_size: size.value, sessid: BX.bitrix_sessid()});
+        journalStatus.textContent = 'Загружаем записи…';
+        try {
+            const response = await fetch(location.href, {method: 'POST', body, cache: 'no-store'});
+            const result = await response.json();
+            if (revision !== journalRevision) return;
+            if (!response.ok || typeof result.html !== 'string') throw new Error(result.error || 'Не удалось загрузить записи.');
+            journal.innerHTML = result.html;
+            journalStatus.textContent = '';
+        } catch (error) {
+            if (revision !== journalRevision) return;
+            size.value = size.querySelector('option[selected]').value;
+            journalStatus.textContent = error instanceof SyntaxError ? 'Обновите страницу и проверьте авторизацию.' : error.message;
+        }
+    }
+    journal.addEventListener('change', event => {
+        if (event.target.name === 'journal_size') loadJournal(1);
+    });
+    journal.addEventListener('click', event => {
+        const button = event.target.closest('[data-journal-page]');
+        if (button) loadJournal(button.dataset.journalPage);
+    });
     const send = document.getElementById('chestnov-upload-action');
     const meter = document.getElementById('chestnov-upload-meter');
     const uploadNotice = document.getElementById('chestnov-upload-notice');
@@ -345,6 +366,7 @@ $upload = UploadJob::view(UploadJob::read(), $active);
         if (button?.value !== 'probe') return;
         event.preventDefault();
         const body = new FormData(this);
+        const probeRevision = journalRevision;
         body.set(button.name, button.value);
         const notice = document.getElementById('chestnov-backup-notice');
         document.getElementById('chestnov-backup-feedback').hidden = false;
@@ -356,8 +378,8 @@ $upload = UploadJob::view(UploadJob::read(), $active);
             const page = new DOMParser().parseFromString(await response.text(), 'text/html');
             const result = page.getElementById('chestnov-backup-notice');
             const updatedJournal = page.getElementById('chestnov-journal-entries');
-            if (response.ok && updatedJournal) {
-                document.getElementById('chestnov-journal-entries').replaceChildren(...updatedJournal.childNodes);
+            if (response.ok && updatedJournal && probeRevision === journalRevision) {
+                journal.replaceChildren(...updatedJournal.childNodes);
             }
             notice.classList.toggle('adm-info-message-red', !response.ok || !result || result.classList.contains('adm-info-message-red'));
             notice.textContent = response.ok && result ? result.textContent : 'Проверка не завершена. Обновите страницу и проверьте авторизацию.';

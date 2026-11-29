@@ -60,10 +60,13 @@ namespace Bitrix\Main\Diag {
 namespace Bitrix\Main\EventLog\Internal {
     class EventLogTable {
         public function __construct(private array $rows) {}
+        private static function matching(array $filter): array {
+            return array_filter(\Bitrix\Main\Diag\EventLogger::$rows, static fn($r) =>
+                $r['MODULE_ID'] === $filter['=MODULE_ID'] && $r['AUDIT_TYPE_ID'] === $filter['=AUDIT_TYPE_ID']);
+        }
+        public static function getCount(array $filter): int { return count(self::matching($filter)); }
         public static function getList(array $query) {
-            $rows = array_filter(\Bitrix\Main\Diag\EventLogger::$rows, static fn($r) =>
-                $r['MODULE_ID'] === $query['filter']['=MODULE_ID'] && $r['AUDIT_TYPE_ID'] === $query['filter']['=AUDIT_TYPE_ID']);
-            return new self(array_slice(array_reverse($rows), 0, $query['limit']));
+            return new self(array_slice(array_reverse(self::matching($query['filter'])), $query['offset'] ?? 0, $query['limit']));
         }
         public function fetchAll() { return $this->rows; }
         public function fetch() { return reset($this->rows); }
@@ -275,6 +278,32 @@ namespace {
         $html = optionsPage($moduleDir, $probe);
         check(!Settings::read()['logging'] && $journal::recent() === $rows && str_contains($html, 'Ведение журнала выключено'),
             'disabling the journal stops new entries and preserves history');
+
+        $savedEvents = \Bitrix\Main\Diag\EventLogger::$rows;
+        $sample = $savedEvents[0];
+        \Bitrix\Main\Diag\EventLogger::$rows = [];
+        for ($i = 1; $i <= 503; $i++) {
+            \Bitrix\Main\Diag\EventLogger::$rows[] = ['ITEM_ID' => "event-$i"] + $sample;
+        }
+        \Bitrix\Main\Diag\EventLogger::$rows[] = ['MODULE_ID' => 'other.module'] + $sample;
+        \Bitrix\Main\Diag\EventLogger::$rows[] = ['AUDIT_TYPE_ID' => 'OTHER_EVENT'] + $sample;
+        foreach ([10, 20, 50, 100, 200, 500] as $size) {
+            $page = $journal::page(1, (string)$size);
+            check(count($page['entries']) === $size && $page['entries'][0]['ITEM_ID'] === 'event-503'
+                && $page['total'] === 503, "journal returns the newest $size matching events");
+        }
+        $page = $journal::page(-1, ['invalid']);
+        check($page['number'] === 1 && $page['size'] === 10, 'invalid journal parameters use the defaults');
+        $html = optionsPage($moduleDir, []);
+        check(str_contains($html, '<option value="10" selected>10</option>') && str_contains($html, 'Страница 1 из 51'),
+            'journal initially displays ten entries per page');
+        $nav = ['chestnov_journal' => 'page', 'journal_page' => '9999', 'journal_size' => '500'];
+        check(isset(uploadRequest($moduleDir, $nav)['error']), 'journal pagination requires a valid session');
+        $html = uploadRequest($moduleDir, $nav + ['valid_session' => true])['html'];
+        check(str_contains($html, 'Страница 2 из 2') && str_contains($html, '<option value="500" selected>500</option>')
+            && substr_count($html, 'class="adm-list-table-row"') === 3 && str_contains($html, '>event-1<')
+            && !str_contains($html, '>event-4<'), 'last journal page contains the three oldest events');
+        \Bitrix\Main\Diag\EventLogger::$rows = $savedEvents;
 
         $base = 'example.ru_20261130_020000_full_abc.tar.gz';
         $handle = fopen("$dir/$base", 'w+b');

@@ -9,6 +9,7 @@ use Bitrix\Main\EventLog\Internal\EventLogTable;
 final class Journal
 {
     private const EVENT = 'CHESTNOV_BACKUP_OPERATION';
+    public const PAGE_SIZES = [10, 20, 50, 100, 200, 500];
 
     public static function record(string $operation, string $message, bool $error = false): void
     {
@@ -29,11 +30,24 @@ final class Journal
 
     public static function recent(): array
     {
-        return EventLogTable::getList([
+        return self::page(1, 100)['entries'];
+    }
+
+    public static function page(mixed $number = 1, mixed $size = 10): array
+    {
+        $size = filter_var($size, FILTER_VALIDATE_INT);
+        $size = in_array($size, self::PAGE_SIZES, true) ? $size : self::PAGE_SIZES[0];
+        $filter = ['=MODULE_ID' => Settings::ID, '=AUDIT_TYPE_ID' => self::EVENT];
+        $total = (int)EventLogTable::getCount($filter);
+        $pages = max(1, (int)ceil($total / $size));
+        $number = min($pages, max(1, (int)filter_var($number, FILTER_VALIDATE_INT)));
+        $entries = EventLogTable::getList([
             'select' => ['TIMESTAMP_X', 'SEVERITY', 'ITEM_ID', 'DESCRIPTION'],
-            'filter' => ['=MODULE_ID' => Settings::ID, '=AUDIT_TYPE_ID' => self::EVENT],
+            'filter' => $filter,
             'order' => ['ID' => 'DESC'],
-            'limit' => 100,
+            'offset' => ($number - 1) * $size,
+            'limit' => $size,
         ])->fetchAll();
+        return compact('entries', 'total', 'number', 'pages', 'size');
     }
 }
