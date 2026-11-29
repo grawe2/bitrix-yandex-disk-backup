@@ -1,0 +1,183 @@
+<?php
+declare(strict_types=1);
+
+namespace Bitrix\Main\Config {
+    if (PHP_SAPI !== 'cli') { exit; }
+    class Option {
+        public static array $rows = [];
+        public static function get($id, $key, $default = '') { return self::$rows[$id][$key] ?? $default; }
+        public static function set($id, $key, $value) { self::$rows[$id][$key] = $value; }
+        public static function delete($id) { unset(self::$rows[$id]); }
+    }
+    class Configuration { public static function getValue($name) { return ['crypto_key' => 'test-installation-secret']; } }
+}
+namespace Bitrix\Main {
+    class Context {
+        public static array $post = [];
+        public static function getCurrent() { return new self; }
+        public function getRequest() { return $this; }
+        public function getHttpHost() { return 'example.ru'; }
+        public function isPost() { return (bool)self::$post; }
+        public function getPost($key) { return self::$post[$key] ?? null; }
+    }
+    class Application {
+        public static string $root;
+        public static object $connection;
+        public static function getDocumentRoot() { return self::$root; }
+        public static function getConnection() { return self::$connection; }
+    }
+    class Loader { public static function includeModule($id) { return true; } }
+    class ModuleManager {
+        public static bool $installed = false;
+        public static function registerModule($id) { self::$installed = true; }
+        public static function unRegisterModule($id) { self::$installed = false; \CAgent::$rows = []; }
+    }
+    class EventManager {
+        public static array $events = [];
+        public static function getInstance() { return new self; }
+        public function registerEventHandlerCompatible($from, $event, $id, $class, $method) { self::$events[$event] = $method; }
+        public function unRegisterEventHandler($from, $event, $id, $class, $method) { unset(self::$events[$event]); }
+    }
+}
+namespace Bitrix\Main\Localization {
+    class Loc {
+        public static function loadMessages($file) {}
+        public static function getMessage($key) { return $key; }
+    }
+}
+namespace {
+    use Chestnov\YaDiskBackup\{Agent, Backups, Disk, Settings, Transfer};
+    use Bitrix\Main\{Application, EventManager, ModuleManager};
+
+    class CModule {
+        public $MODULE_VERSION, $MODULE_VERSION_DATE, $MODULE_NAME, $MODULE_DESCRIPTION, $PARTNER_NAME, $PARTNER_URI;
+    }
+    class CAgent {
+        public static array $rows = [];
+        public static function GetList($order, $filter) { return new self; }
+        public function Fetch() { return self::$rows[1] ?? false; }
+        public static function AddAgent($name, $module, $period, $interval) {
+            self::$rows[1] = ['ID' => 1, 'NAME' => $name, 'AGENT_INTERVAL' => $interval];
+            return 1;
+        }
+        public static function Update($id, $fields) { self::$rows[$id] = $fields + self::$rows[$id]; return $id; }
+        public static function RemoveModuleAgents($module) { self::$rows = []; }
+    }
+    const B_PROLOG_INCLUDED = true;
+    function bitrix_sessid_post() { return ''; }
+    function check_bitrix_sessid() { return !empty(\Bitrix\Main\Context::$post['valid_session']); }
+    function optionsPage(string $moduleDir, array $post): string {
+        \Bitrix\Main\Context::$post = $post;
+        ob_start();
+        include "$moduleDir/options.php";
+        return ob_get_clean();
+    }
+    function ConvertTimeStamp($time, $format) { return date('Y-m-d H:i:s', $time); }
+    function check(bool $ok, string $label): void {
+        if (!$ok) { throw new RuntimeException($label); }
+        echo "OK $label\n";
+    }
+
+    $moduleDir = dirname(__DIR__) . '/local/modules/chestnov.yadiskbackup';
+    foreach (['disk', 'backups', 'settings', 'transfer', 'agent'] as $name) { require "$moduleDir/lib/$name.php"; }
+
+    class MemoryDisk extends Disk {
+        public array $nodes = [];
+        public array $sent = [];
+        public bool $interrupt = false;
+        public function __construct() {}
+        public function mkdir(string $path): void {
+            $this->nodes[$path] = ['type' => 'dir', 'resource_id' => uniqid(), 'name' => basename($path)];
+        }
+        public function info(string $path): array { return $this->nodes[$path] ?? []; }
+        public function tag(string $path, array $properties): void {
+            $this->nodes[$path]['custom_properties'] = $properties + ($this->nodes[$path]['custom_properties'] ?? []);
+        }
+        public function upload(string $path, $stream, int $size): void {
+            if ($this->interrupt) { throw new RuntimeException('simulated interruption'); }
+            $bytes = 0;
+            while (!feof($stream)) { $bytes += strlen(fread($stream, 1048576)); }
+            if ($bytes !== $size) { throw new RuntimeException('stream size mismatch'); }
+            $this->nodes[$path] = ['type' => 'file', 'name' => basename($path), 'size' => $bytes];
+            $this->sent[] = $path;
+        }
+        public function children(string $path): iterable {
+            foreach ($this->nodes as $key => $node) {
+                if (dirname($key) === $path) { yield $node; }
+            }
+        }
+        public function remove(string $path): void {
+            foreach (array_keys($this->nodes) as $key) {
+                if ($key === $path || str_starts_with($key, $path . '/')) { unset($this->nodes[$key]); }
+            }
+        }
+    }
+
+    Application::$root = sys_get_temp_dir() . '/chestnov-test-' . bin2hex(random_bytes(8));
+    $dir = Backups::directory();
+    mkdir($dir, 0700, true);
+    try {
+        $GLOBALS['USER'] = new class { public function IsAdmin() { return true; } };
+        require "$moduleDir/install/index.php";
+        $installer = new chestnov_yadiskbackup();
+        $installer->DoInstall();
+        check(ModuleManager::$installed && count(EventManager::$events) === 2 && count(CAgent::$rows) === 1, 'installation registers agent and completion observers');
+        Agent::schedule(900);
+        check(CAgent::$rows[1]['AGENT_INTERVAL'] === 900 && count(CAgent::$rows) === 1, 'interval updates existing agent');
+        Application::$connection = new class { public function lock($name, $seconds) { return false; } };
+        check(Agent::execute([])[1] === 'Выгрузка уже выполняется.', 'concurrent transfer excluded');
+        $token = 'test-only-token';
+        $encrypted = Settings::seal($token);
+        check($encrypted !== $token && Settings::token(['secret' => $encrypted]) === $token, 'token encryption roundtrip');
+        $form = ['chestnov_action' => 'save', 'folder' => 'example.ru', 'token' => $token, 'interval' => '30', 'keep' => '4'];
+        check(str_contains(optionsPage($moduleDir, $form), 'Сессия истекла') && Settings::read()['secret'] === '', 'settings reject invalid CSRF token');
+        $html = optionsPage($moduleDir, $form + ['valid_session' => true]);
+        check(str_contains($html, 'Настройки сохранены') && !str_contains($html, $token)
+            && Settings::read()['keep'] === 4 && CAgent::$rows[1]['AGENT_INTERVAL'] === 1800, 'settings page saves encrypted token, retention and interval');
+        $html = optionsPage($moduleDir, ['chestnov_action' => 'send', 'valid_session' => true]);
+        check(str_contains($html, 'Выгрузка уже выполняется.'), 'manual button uses the shared transfer lock');
+
+        $base = 'example.ru_20261130_020000_full_abc.tar.gz';
+        $handle = fopen("$dir/$base", 'w+b');
+        fwrite($handle, str_repeat("\0", 12) . 'LN' . pack('v', 1));
+        ftruncate($handle, 500 * 1048576);
+        fclose($handle);
+        check(!isset(Backups::scan($dir)[$base]), 'missing last volume rejected');
+        file_put_contents("$dir/$base.1", 'last');
+        Backups::recordSuccess(['arc_name' => "$dir/$base.1"]);
+        file_put_contents("$dir/example.ru_20261130_030000_full_new.tar", 'still writing');
+        $copy = Backups::latest();
+        check($copy['parts'][0]['name'] === $base && count($copy['parts']) === 2, 'latest finished copy selected over newer unconfirmed archive');
+        $disk = new MemoryDisk();
+        $root = '/example.ru';
+        $disk->probe($root);
+        check(count($disk->nodes) === 1, 'connection probe writes, verifies and removes test file');
+        $transfer = new Transfer($disk, 'owner');
+        for ($i = 1; $i <= 4; ++$i) {
+            $old = "$root/2026-11-0" . $i . '_02-00-00';
+            $disk->mkdir($old);
+            $disk->tag($old, ['chestnov_owner' => $i === 1 ? 'someone-else' : 'owner', 'chestnov_complete' => 'Y']);
+        }
+        [$done] = $transfer->step($root, $dir, $copy, 3);
+        check(!$done && count($disk->sent) === 2, '500 MiB streamed in one step');
+        $disk->interrupt = true;
+        try { $transfer->step($root, $dir, $copy, 3); throw new LogicException('missing simulated failure'); }
+        catch (RuntimeException $e) { check($e->getMessage() === 'simulated interruption', 'interrupted transfer'); }
+        check((bool)$disk->info("$root/2026-11-02_02-00-00"), 'interruption preserves previous copies');
+        $disk->interrupt = false;
+        [$done] = $transfer->step($root, $dir, $copy, null);
+        check($done && count($disk->sent) === 3 && (bool)$disk->info("$root/2026-11-02_02-00-00"), 'retry skips confirmed volume and unlimited retention preserves copies');
+        $transfer->step($root, $dir, $copy, 3);
+        check(count($disk->sent) === 3 && !$disk->info("$root/2026-11-02_02-00-00") && (bool)$disk->info("$root/2026-11-01_02-00-00"), 'no duplicate upload; only oldest owned copy rotated');
+        $installer->DoUninstall();
+        check(!ModuleManager::$installed && !EventManager::$events && !CAgent::$rows, 'uninstallation cleans registration');
+        echo 'Peak memory: ' . memory_get_peak_usage(true) . " bytes\n";
+    } finally {
+        foreach (new DirectoryIterator($dir) as $file) {
+            if ($file->isFile()) { unlink($file->getPathname()); }
+        }
+        rmdir($dir);
+        rmdir(dirname($dir));
+        rmdir(Application::$root);
+    }
+}
