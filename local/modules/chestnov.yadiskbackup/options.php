@@ -193,6 +193,60 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
 ]);
 $upload = UploadJob::view(UploadJob::read(), $active);
 ?>
+<style>
+.chestnov-journal-pager {
+    display: flex;
+    align-items: center;
+    flex-wrap: wrap;
+    gap: 6px 28px;
+    padding: 6px 12px 6px 24px;
+    border-block: 1px solid #e4e9ed;
+    background: #fff;
+    color: #535c69;
+    font: 11px/1.4 Arial, sans-serif;
+    text-transform: uppercase;
+}
+.chestnov-journal-pages, .chestnov-journal-directions, .chestnov-journal-limit {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+}
+.chestnov-journal-directions { gap: 20px; }
+.chestnov-journal-limit { margin-inline-start: auto; }
+.chestnov-journal-pager button {
+    padding: 4px 0;
+    border: 0;
+    background: transparent;
+    box-shadow: none;
+    color: #0069b8;
+    font: inherit;
+    text-decoration: underline;
+    text-transform: inherit;
+    cursor: pointer;
+}
+.chestnov-journal-pager button:disabled { color: #535c69; text-decoration: none; cursor: default; }
+.chestnov-journal-prev::before, .chestnov-journal-next::after {
+    content: "";
+    display: inline-block;
+    width: 6px;
+    height: 6px;
+    border: solid currentColor;
+    border-width: 0 2px 2px 0;
+}
+.chestnov-journal-prev::before { margin-right: 5px; transform: rotate(135deg); }
+.chestnov-journal-next::after { margin-left: 5px; transform: rotate(-45deg); }
+#chestnov-journal-size {
+    min-width: 64px;
+    height: 40px;
+    padding-inline: 10px;
+    border: 1px solid #c6cdd3;
+    border-radius: 3px;
+    background-color: #fff;
+    box-shadow: none;
+    color: #535c69;
+    font: inherit;
+}
+</style>
 <form method="post" id="chestnov-backup-settings">
     <?= bitrix_sessid_post() ?>
     <?php $tabs->Begin(); $tabs->BeginNextTab(); ?>

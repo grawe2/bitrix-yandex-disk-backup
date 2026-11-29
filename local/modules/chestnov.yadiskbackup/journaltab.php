@@ -7,17 +7,12 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
     return;
 }
 $page = Journal::page($request->getPost('journal_page'), $request->getPost('journal_size'));
+$current = $page['number'];
+$last = $page['pages'];
+$numbers = array_unique([1, ...range(max(1, $current - 2), min($last, $current + 2)), $last]);
 ?>
 <input type="hidden" name="journal_page" value="<?= $page['number'] ?>">
-<p>
-    <label for="chestnov-journal-size">Записей на странице</label>
-    <select id="chestnov-journal-size" name="journal_size">
-        <?php foreach (Journal::PAGE_SIZES as $size): ?>
-            <option value="<?= $size ?>"<?= $size === $page['size'] ? ' selected' : '' ?>><?= $size ?></option>
-        <?php endforeach ?>
-    </select>
-    · Всего записей: <?= $page['total'] ?>
-</p>
+<p>Всего записей: <?= $page['total'] ?></p>
 <?php if (!$config['logging']): ?>
     <p>Ведение журнала выключено. Чтобы записывать новые события, отметьте «Вести журнал» в настройках и нажмите «Сохранить».</p>
 <?php endif ?>
@@ -42,10 +37,27 @@ $page = Journal::page($request->getPost('journal_page'), $request->getPost('jour
 <?php elseif ($config['logging']): ?>
     <p>Записей пока нет.</p>
 <?php endif ?>
-<?php if ($page['pages'] > 1): ?>
-    <nav aria-label="Страницы журнала">
-        <button type="button" class="adm-btn" data-journal-page="<?= $page['number'] - 1 ?>" <?= $page['number'] === 1 ? 'disabled' : '' ?>>Назад</button>
-        <span>Страница <?= $page['number'] ?> из <?= $page['pages'] ?></span>
-        <button type="button" class="adm-btn" data-journal-page="<?= $page['number'] + 1 ?>" <?= $page['number'] === $page['pages'] ? 'disabled' : '' ?>>Вперёд</button>
-    </nav>
-<?php endif ?>
+<nav class="chestnov-journal-pager" aria-label="Страницы журнала">
+    <div class="chestnov-journal-pages">
+        <span>Страницы:</span>
+        <?php $previous = 0; foreach ($numbers as $number): ?>
+            <?php if ($number > $previous + 1): ?><span aria-hidden="true">…</span><?php endif ?>
+            <?php if ($number === $current): ?>
+                <strong aria-current="page" aria-label="Страница <?= $current ?> из <?= $last ?>"><?= $current ?></strong>
+            <?php else: ?>
+                <button type="button" data-journal-page="<?= $number ?>" aria-label="Страница <?= $number ?>"><?= $number ?></button>
+            <?php endif ?>
+        <?php $previous = $number; endforeach ?>
+    </div>
+    <div class="chestnov-journal-directions">
+        <button type="button" class="chestnov-journal-prev" data-journal-page="<?= $current - 1 ?>" <?= $current === 1 ? 'disabled' : '' ?>>Предыдущая</button>
+        <button type="button" class="chestnov-journal-next" data-journal-page="<?= $current + 1 ?>" <?= $current === $last ? 'disabled' : '' ?>>Следующая</button>
+    </div>
+    <label class="chestnov-journal-limit" for="chestnov-journal-size">На странице:
+        <select id="chestnov-journal-size" name="journal_size">
+            <?php foreach (Journal::PAGE_SIZES as $size): ?>
+                <option value="<?= $size ?>"<?= $size === $page['size'] ? ' selected' : '' ?>><?= $size ?></option>
+            <?php endforeach ?>
+        </select>
+    </label>
+</nav>

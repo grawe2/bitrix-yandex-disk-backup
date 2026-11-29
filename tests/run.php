@@ -297,6 +297,11 @@ namespace {
         $html = optionsPage($moduleDir, []);
         check(str_contains($html, '<option value="10" selected>10</option>') && str_contains($html, 'Страница 1 из 51'),
             'journal initially displays ten entries per page');
+        $middle = uploadRequest($moduleDir, ['chestnov_journal' => 'page', 'journal_page' => '25', 'valid_session' => true])['html'];
+        check(str_contains($middle, 'aria-current="page" aria-label="Страница 25 из 51"')
+            && str_contains($middle, 'aria-label="Страница 1"') && str_contains($middle, 'aria-label="Страница 51"')
+            && substr_count($middle, 'aria-hidden="true">…') === 2 && !str_contains($middle, 'aria-label="Страница 10"'),
+            'journal pager provides direct navigation and limits the number of visible pages');
         $nav = ['chestnov_journal' => 'page', 'journal_page' => '9999', 'journal_size' => '500'];
         check(isset(uploadRequest($moduleDir, $nav)['error']), 'journal pagination requires a valid session');
         $html = uploadRequest($moduleDir, $nav + ['valid_session' => true])['html'];
