@@ -59,6 +59,22 @@ class Disk
         return $this->request('GET', '/resources', ['path' => $path, 'fields' => 'type,size,sha256,custom_properties,resource_id'], allowMissing: true);
     }
 
+    public function freeBytes(): int
+    {
+        try {
+            $quota = $this->request('GET', '', ['fields' => 'total_space,used_space']);
+        } catch (RuntimeException $e) {
+            if ($e->getCode() === 403) {
+                throw new RuntimeException('Токен не позволяет узнать свободное место. Разрешите приложению читать информацию о Диске и сохраните новый токен.', 403, $e);
+            }
+            throw $e;
+        }
+        if (!is_int($quota['total_space'] ?? null) || !is_int($quota['used_space'] ?? null)) {
+            throw new RuntimeException('Диск не сообщил объём свободного места.');
+        }
+        return max(0, $quota['total_space'] - $quota['used_space']);
+    }
+
     public function mkdir(string $path): void
     {
         $this->request('PUT', '/resources', ['path' => $path]);
@@ -232,7 +248,8 @@ class Disk
             $ok = curl_exec($curl);
             $code = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
             if ($ok === false) {
-                throw new RuntimeException('Скачивание прервано. Попробуйте продолжить.');
+                $errno = curl_errno($curl);
+                throw new RuntimeException('Скачивание прервано.', in_array($errno, [6, 7, 18, 28, 52, 55, 56], true) ? -$errno : 0);
             }
             if (in_array($code, [301, 302, 303, 307, 308], true)) {
                 $address = (string)curl_getinfo($curl, CURLINFO_REDIRECT_URL);
@@ -272,6 +289,7 @@ class Disk
 
     public function probe(string $root): void
     {
+        $this->freeBytes();
         $this->ensureRoot($root);
         $path = $root . '/.chestnov-check-' . bin2hex(random_bytes(12));
         $stream = fopen('php://temp', 'w+b');

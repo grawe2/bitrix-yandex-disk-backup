@@ -95,8 +95,9 @@ namespace {
         public static function GetList($order, $filter) { return new self; }
         public function Fetch() { return self::$rows[1] ?? false; }
         public static function AddAgent($name, $module, $period, $interval, $dateCheck, $active, $next) {
-            self::$rows[1] = ['ID' => 1, 'NAME' => $name, 'AGENT_INTERVAL' => $interval, 'ACTIVE' => $active];
-            return 1;
+            $id = count(self::$rows) + 1;
+            self::$rows[$id] = ['ID' => $id, 'NAME' => $name, 'AGENT_INTERVAL' => $interval, 'ACTIVE' => $active];
+            return $id;
         }
         public static function Update($id, $fields) { self::$rows[$id] = $fields + self::$rows[$id]; return $id; }
         public static function RemoveModuleAgents($module) { self::$rows = []; }
@@ -142,6 +143,8 @@ namespace {
     class MemoryDisk extends Disk {
         public array $nodes = [];
         public array $sent = [];
+        public int $capacity = PHP_INT_MAX;
+        public function freeBytes(): int { return $this->capacity; }
         public bool $interrupt = false;
         public array $contents = [];
         public ?Closure $observeUpload = null;
@@ -167,7 +170,7 @@ namespace {
         }
         public function downloadRange(string $path, int $offset, int $length, int $size, $destination): void {
             fwrite($destination, substr($this->contents[$path], $offset, $length));
-            if ($this->interrupt) { throw new RuntimeException('interrupted'); }
+            if ($this->interrupt) { throw new RuntimeException('interrupted', -28); }
         }
         public function children(string $path): iterable {
             foreach ($this->nodes as $key => $node) {
@@ -213,7 +216,7 @@ namespace {
             public bool $available = false;
             private string $optionName;
             public function lock($name, $seconds) {
-                if ($name === Settings::ID . '.control') { return true; }
+                if (in_array($name, [Settings::ID . '.control', Settings::ID . '.download'], true)) { return true; }
                 if (!$this->available) { return false; }
                 $this->available = false;
                 return true;
@@ -332,6 +335,10 @@ namespace {
             $disk->mkdir($old);
             $disk->tag($old, ['chestnov_owner' => $i === 1 ? 'someone-else' : $owner, 'chestnov_complete' => 'Y']);
         }
+        $disk->capacity = 1;
+        try { $transfer->step($root, $dir, $copy, 3); throw new LogicException('expected insufficient quota'); }
+        catch (RuntimeException $e) { check($e->getCode() === 507 && count($disk->sent) === 1, 'insufficient quota stops before sending any backup bytes'); }
+        $disk->capacity = PHP_INT_MAX;
         [$done] = $transfer->step($root, $dir, $copy, 3);
         check(!$done && count($disk->sent) === 2, '500 MiB streamed in one step');
         $disk->interrupt = true;
@@ -339,7 +346,9 @@ namespace {
         catch (RuntimeException $e) { check($e->getMessage() === 'simulated interruption', 'interrupted transfer'); }
         check((bool)$disk->info("$root/2026-11-02_02-00-00"), 'interruption preserves previous copies');
         $disk->interrupt = false;
+        $disk->capacity = strlen('last');
         [$done] = $transfer->step($root, $dir, $copy, null);
+        $disk->capacity = PHP_INT_MAX;
         check($done && count($disk->sent) === 3 && (bool)$disk->info("$root/2026-11-02_02-00-00"), 'retry skips confirmed volume and unlimited retention preserves copies');
         $transfer->step($root, $dir, $copy, 3);
         check(count($disk->sent) === 3 && !$disk->info("$root/2026-11-02_02-00-00") && (bool)$disk->info("$root/2026-11-01_02-00-00"), 'no duplicate upload; only oldest owned copy rotated');
@@ -408,6 +417,28 @@ namespace {
         $down->step($cancel['id']);
         $down->cancel($cancel['id']);
         check(Download::pending() === null && !glob("$dir/.chestnov-*.part"), 'cancellation clears staged files');
+        $queuedDownload = $down->enqueue($folder, Settings::read());
+        $callback = end(CAgent::$rows)['NAME'];
+        preg_match("/run\('([a-f0-9]{24})'\)/", $callback, $worker);
+        check($queuedDownload['total'] === 0 && $down->enqueue($folder, Settings::read())['id'] === $queuedDownload['id'],
+            'download queues without reading the archive and repeated start reuses the job');
+        $disk->interrupt = true;
+        check(Download::run($worker[1], $disk) === $callback && $down->status()['retry'] !== '' && !$down->status()['paused'],
+            'download agent keeps its job and reports a retry after a network timeout');
+        $disk->interrupt = false;
+        do { $again = Download::run($worker[1], $disk); } while ($again);
+        check($down->status()['done'] && $down->status()['id'] === $queuedDownload['id']
+            && is_file("$dir/" . $down->status()['base']), 'download agent publishes the archive with no browser steps');
+        $queuedDownload = $down->enqueue($folder, Settings::read());
+        $down->cancel($queuedDownload['id']);
+        check(Download::pending() === null, 'a queued download can be cancelled before the worker starts');
+        $cloudStart = ['chestnov_cloud' => 'start', 'folder' => $folder];
+        check(isset(uploadRequest($moduleDir, $cloudStart)['error']), 'cloud queue requires a valid session');
+        $enqueued = uploadRequest($moduleDir, $cloudStart + ['valid_session' => true])['result'];
+        $read = uploadRequest($moduleDir, ['chestnov_cloud' => 'status', 'valid_session' => true])['result'];
+        check($read['id'] === $enqueued['id'] && $read['bytes'] === 0, 'cloud status reads the queue without starting network I/O');
+        uploadRequest($moduleDir, ['chestnov_cloud' => 'cancel', 'job' => $read['id'], 'valid_session' => true]);
+        check(Download::pending() === null, 'cloud cancel removes a queued task');
         file_put_contents("$dir/$small.1", 'change');
         touch("$dir/$small.1", $source['parts'][1]['mtime']);
         $changed = Backups::scan($dir)[$small];
@@ -450,6 +481,7 @@ namespace {
         $background->interrupt = true;
         Agent::run($background);
         $retry = UploadJob::read();
+        check(str_contains(UploadJob::view($retry, true)['telemetry'], 'Следующая попытка'), 'retry status shows the scheduled retry time');
         check($retry['state'] === 'retry' && $retry['archive'] === $small && $GLOBALS['pPERIOD'] === 30, 'network failure schedules the same archive for retry');
         $background->interrupt = false;
         Agent::run($background);
@@ -458,6 +490,23 @@ namespace {
         UploadJob::save($retry);
         Agent::run($background);
         $finishedUpload = UploadJob::view(UploadJob::read(), true);
+        $sample = array_replace(UploadJob::read(), ['state' => 'running', 'speed' => 2 * 1048576, 'advancedAt' => time()]);
+        check(str_contains(UploadJob::view($sample, true)['telemetry'], '2,00 МиБ/с')
+            && !str_contains(UploadJob::view(array_replace($sample, ['advancedAt' => time() - 60]), true)['telemetry'], 'МиБ/с'),
+            'speed uses recent progress and disappears when bytes stop moving');
+        $health = UploadJob::health(Settings::read());
+        check(str_contains($health['copy'], '30.11.2026 04:00:00') && $health['agent'] !== 'Нет данных',
+            'verified archive date and agent heartbeat are distinct');
+        check(str_contains(UploadJob::health(array_replace(Settings::read(), ['folder' => 'elsewhere']))['copy'], 'Ожидается'),
+            'changing the destination hides the old verified archive');
+        $saved = \Bitrix\Main\Config\Option::get(Settings::ID, 'verified_copy');
+        $oldCopy = json_decode($saved, true);
+        $oldCopy['folder'] = date('Y-m-d_H-i-s', time() - 50 * 3600) . '_0123456789abcdef';
+        $oldCopy['verified'] = time();
+        \Bitrix\Main\Config\Option::set(Settings::ID, 'verified_copy', json_encode($oldCopy));
+        check(UploadJob::health(Settings::read())['stale'] && !UploadJob::health(array_replace(Settings::read(), ['freshHours' => 72]))['stale'],
+            'verifying an old archive today does not reset its age, and the threshold is independent of the agent interval');
+        \Bitrix\Main\Config\Option::set(Settings::ID, 'verified_copy', $saved);
         check(!$finishedUpload['busy'] && $finishedUpload['percent'] === 100 && $finishedUpload['archive'] === $small
             && count($background->sent) === 2, 'agent completes the pinned backup after closing the page despite a newer archive');
         Agent::run($background);

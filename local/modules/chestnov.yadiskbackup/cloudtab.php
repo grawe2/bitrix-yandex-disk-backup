@@ -24,7 +24,9 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
     const cancel = find('[data-cancel]');
     const progress = find('[data-progress]');
     const restore = find('[data-restore]');
-    let job = '';
+    let state = null;
+    let timer;
+    let revision = 0;
     let running = false;
 
     async function request(action, fields = {}) {
@@ -37,44 +39,70 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
 
     function busy(value) {
         running = value;
-        refresh.disabled = value;
-        copies.querySelectorAll('button').forEach(button => { button.disabled = value || button.dataset.unavailable === '1'; });
+        refresh.disabled = cancel.disabled = value;
+        for (const button of copies.querySelectorAll('button')) {
+            const resume = state?.paused && button.dataset.resume === state.folder;
+            button.disabled = value || button.dataset.unavailable === '1' || (!!state && !state.done && !resume);
+        }
     }
 
-    function draw(state) {
-        const percent = state.done ? 100 : Math.min(99, Math.floor(state.bytes / state.total * 100));
-        progress.hidden = false;
+    function draw(current) {
+        state = current;
+        cancel.hidden = !state || state.done || state.stopping;
+        restore.hidden = !state?.done;
+        progress.hidden = !state?.total;
+        for (const button of copies.querySelectorAll('[data-resume]')) {
+            button.textContent = state?.paused && button.dataset.resume === state.folder ? 'Продолжить скачивание' : 'Скачать на сайт';
+        }
+        if (!state) return;
+        const percent = state.done ? 100 : (state.total ? Math.min(99, Math.floor(state.bytes * 100 / state.total)) : 0);
         find('progress').value = percent;
         find('[data-progress] span').textContent = percent + '% · ' + (state.bytes / 1048576).toFixed(1)
             + ' из ' + (state.total / 1048576).toFixed(1) + ' МиБ';
+        if (state.done) {
+            status.textContent = 'Копия готова. В списке Битрикса выберите архив ' + state.base + ' и действие «Восстановить».';
+        } else if (state.stopping) {
+            status.textContent = 'Агент останавливает скачивание…';
+        } else if (state.paused) {
+            status.textContent = state.error || 'Скачивание приостановлено. Нажмите «Продолжить скачивание».';
+        } else {
+            status.textContent = state.retry ? 'Следующая попытка скачивания в ' + state.retry
+                : (state.total ? 'Агент скачивает ' + state.folder + ' на сайт.' : 'Скачивание в очереди. Ожидание запуска агента.');
+        }
     }
 
-    async function download(folder, button) {
-        if (running) return;
-        busy(true);
-        restore.hidden = true;
-        progress.hidden = true;
-        status.textContent = 'Подготовка копии ' + folder + '…';
+    function schedulePoll() {
+        clearTimeout(timer);
+        if (state && !state.done && !state.paused && !document.hidden) timer = setTimeout(pollStatus, 3000);
+    }
+
+    async function pollStatus() {
+        const ticket = revision;
         try {
-            let state = await request('start', {folder});
-            job = state.id;
-            cancel.hidden = state.done;
-            draw(state);
-            while (!state.done) {
-                if (!job) return;
-                status.textContent = state.bytes === state.total ? 'Проверяем тома и готовим копию к восстановлению…' : 'Скачиваем ' + folder + ' на сайт…';
-                state = await request('step', {job});
-                draw(state);
-            }
-            job = '';
-            cancel.hidden = true;
-            restore.hidden = false;
-            status.textContent = 'Копия готова. В списке Битрикса выберите архив ' + state.base + ' и действие «Восстановить».';
+            const current = await request('status');
+            if (ticket !== revision) return;
+            draw(current);
+            if (!current) status.textContent = 'Скачивание отменено.';
+            busy(running);
+        } catch (error) {
+            if (ticket === revision) status.textContent = error.message;
+        } finally {
+            if (ticket === revision) schedulePoll();
+        }
+    }
+    document.addEventListener('visibilitychange', schedulePoll);
+
+    async function download(folder) {
+        if (running) return;
+        ++revision;
+        busy(true);
+        try {
+            draw(await request('start', {folder}));
         } catch (error) {
             status.textContent = error.message;
-            if (job) button.textContent = 'Продолжить скачивание';
         } finally {
             busy(false);
+            schedulePoll();
         }
     }
 
@@ -93,16 +121,15 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
     }
 
     async function list(notice = '') {
+        ++revision;
+        clearTimeout(timer);
         busy(true);
         status.textContent = 'Читаем список с Яндекс Диска…';
         try {
-            const {copies: folders, ids, pending} = await request('list');
+            const {copies: folders, ids, state: current} = await request('list');
             copies.replaceChildren();
-            job = pending?.id || '';
-            cancel.hidden = !job;
-            const summary = pending ? 'Приостановлено скачивание ' + pending.folder + '.'
-                : (folders.length ? '' : 'В выбранной папке пока нет завершённых копий модуля.');
-            status.textContent = [notice, summary].filter(Boolean).join(' ');
+            status.textContent = notice || (folders.length ? '' : 'В выбранной папке пока нет завершённых копий модуля.');
+            draw(current);
             if (!folders.length) return;
             const table = document.createElement('table');
             table.className = 'adm-list-table';
@@ -127,8 +154,9 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
                 const button = document.createElement('button');
                 button.type = 'button';
                 button.className = 'adm-btn';
-                button.textContent = pending?.folder === folder ? 'Продолжить скачивание' : 'Скачать на сайт';
-                button.addEventListener('click', () => download(folder, button));
+                button.dataset.resume = folder;
+                button.textContent = state?.paused && state.folder === folder ? 'Продолжить скачивание' : 'Скачать на сайт';
+                button.addEventListener('click', () => download(folder));
                 const remove = document.createElement('button');
                 remove.type = 'button';
                 remove.className = 'adm-btn';
@@ -141,27 +169,34 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
             copies.append(table);
         } catch (error) {
             status.textContent = [notice, error.message].filter(Boolean).join(' ');
+            try {
+                const current = await request('status');
+                if (current) draw(current);
+            } catch {}
         } finally {
             busy(false);
+            schedulePoll();
         }
     }
 
     cancel.addEventListener('click', async () => {
-        if (!job || !window.confirm('Отменить скачивание и удалить временные тома этой копии?')) return;
-        // Между шагами завершаем цикл и освобождаем серверную блокировку.
-        const previous = job;
-        job = '';
-        cancel.disabled = true;
+        if (!state || running || !window.confirm('Отменить скачивание и удалить временные тома этой копии?')) return;
+        ++revision;
+        clearTimeout(timer);
+        busy(true);
         try {
-            while (running) await new Promise(resolve => setTimeout(resolve, 100));
-            await request('cancel', {job: previous});
-            progress.hidden = true;
-            await list();
+            const response = await request('cancel', {job: state.id});
+            if (response?.stopping) {
+                draw({...state, stopping: true});
+            } else {
+                draw(null);
+                await list('Скачивание отменено.');
+            }
         } catch (error) {
-            job = previous;
             status.textContent = error.message;
         } finally {
-            cancel.disabled = false;
+            busy(false);
+            schedulePoll();
         }
     });
     refresh.addEventListener('click', () => list());

@@ -9,6 +9,11 @@ final class CloudCopies
 
     public function __construct(private readonly Disk $disk, private readonly string $root) {}
 
+    public static function validFolder(string $folder): bool
+    {
+        return preg_match(self::FOLDER, $folder) === 1;
+    }
+
     private function complete(array $item): bool
     {
         $properties = $item['custom_properties'] ?? [];
@@ -27,7 +32,7 @@ final class CloudCopies
         $folders = [];
         if ($this->disk->info($this->root)) {
             foreach ($this->disk->children($this->root) as $item) {
-                if ($this->complete($item) && preg_match(self::FOLDER, $item['name'])) {
+                if ($this->complete($item) && self::validFolder($item['name'])) {
                     $folders[$item['name']] = $item['resource_id'] ?? '';
                 }
             }
@@ -38,7 +43,7 @@ final class CloudCopies
 
     public function moveToTrash(string $folder, string $expectedId): void
     {
-        if ($expectedId === '' || !preg_match(self::FOLDER, $folder)) {
+        if ($expectedId === '' || !self::validFolder($folder)) {
             throw new \RuntimeException('Обновите список и выберите копию для удаления.');
         }
         $pending = Download::pending();
@@ -55,7 +60,7 @@ final class CloudCopies
 
     public function manifest(string $folder): array
     {
-        $info = preg_match(self::FOLDER, $folder) ? $this->disk->info($this->root . '/' . $folder) : [];
+        $info = self::validFolder($folder) ? $this->disk->info($this->root . '/' . $folder) : [];
         if (!$this->complete($info)) {
             throw new \UnexpectedValueException('Готовая копия не найдена в выбранной папке.');
         }

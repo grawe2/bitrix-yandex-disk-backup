@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Chestnov\YaDiskBackup;
 
+use Bitrix\Main\Application;
 use RuntimeException;
 
 final class Transfer
@@ -42,10 +43,27 @@ final class Transfer
             if ($limit !== null && ($this->disk->info($path)['custom_properties']['chestnov_owner'] ?? '') === $this->owner) {
                 $this->rotate($root, $limit, $path);
             }
-            return [true, "Копия уже есть на Диске. Размеры и SHA-256 всех томов совпадают. Папка: $path"];
+            return [true, "Копия уже есть на Диске. Размеры и SHA-256 всех томов совпадают. Папка: $path", $folder];
         }
         $contentHash = static fn(): string => hash('sha256', implode('', array_map($localHash, $copy['parts'])));
         $path = $this->destination($root, $copy, $contentHash);
+        $files = [];
+        foreach ($this->disk->children($path) as $file) {
+            $files[$file['name']] = $file;
+        }
+        $missing = [];
+        foreach ($copy['parts'] as $index => $part) {
+            $info = $files[$part['name']] ?? [];
+            if (($info['type'] ?? '') !== 'file' || ($info['size'] ?? null) !== $part['size']
+                || ($info['sha256'] ?? '') !== $localHash($part)) {
+                $missing[$index] = $part['size'];
+            }
+        }
+        $needed = array_sum($missing);
+        if ($needed > 0 && ($free = $this->disk->freeBytes()) < $needed) {
+            $short = number_format((int)ceil(($needed - $free) / 1048576), 0, ',', ' ');
+            throw new RuntimeException("Недостаточно места на Яндекс Диске. Для оставшихся томов освободите ещё $short МиБ.", 507);
+        }
         if (($this->disk->info($path)['custom_properties']['chestnov_complete'] ?? '') === 'Y') {
             $this->disk->tag($path, ['chestnov_complete' => 'N']);
         }
@@ -55,9 +73,7 @@ final class Transfer
         foreach ($copy['parts'] as $index => $part) {
             $this->checkpoint?->__invoke();
             $remote = $path . '/' . $part['name'];
-            $info = $this->disk->info($remote);
-            if (($info['type'] ?? '') === 'file' && ($info['size'] ?? null) === $part['size']
-                && ($info['sha256'] ?? '') === $localHash($part)) {
+            if (!isset($missing[$index])) {
                 $confirmed += $part['size'];
                 continue;
             }
@@ -105,7 +121,7 @@ final class Transfer
         if ($limit !== null) {
             $this->rotate($root, $limit, $path);
         }
-        return [true, "Размеры и SHA-256 всех томов совпадают. Проверено томов: $total. Папка: $path"];
+        return [true, "Размеры и SHA-256 всех томов совпадают. Проверено томов: $total. Папка: $path", basename($path)];
     }
 
     private function verifyPart(array $part, array $stored, \Closure $localHash): void
@@ -178,8 +194,21 @@ final class Transfer
             if (($info['resource_id'] ?? null) !== $id || ($info['custom_properties']['chestnov_owner'] ?? '') !== $this->owner) {
                 throw new RuntimeException('Папка изменилась до очистки. Повторите проверку.');
             }
-            $this->checkpoint?->__invoke();
-            $this->disk->remove($path);
+            $db = Application::getConnection();
+            $lock = Settings::ID . '.download';
+            if (!$db->lock($lock, 0)) {
+                continue;
+            }
+            try {
+                $download = Download::pending();
+                if ($download && $download['root'] . '/' . $download['folder'] === $path) {
+                    continue;
+                }
+                $this->checkpoint?->__invoke();
+                $this->disk->remove($path);
+            } finally {
+                $db->unlock($lock);
+            }
         }
     }
 }

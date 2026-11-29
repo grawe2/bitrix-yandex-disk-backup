@@ -41,7 +41,7 @@ if ($request->isPost() && $request->getPost('chestnov_upload') !== null) {
         } elseif ($command !== 'status') {
             throw new RuntimeException('Неизвестная операция.');
         }
-        $payload = ['upload' => UploadJob::view(UploadJob::read(), $active), 'notice' => $notice];
+        $payload = ['upload' => UploadJob::view(UploadJob::read(), $active), 'health' => UploadJob::health($config), 'notice' => $notice];
     } catch (Throwable $e) {
         $payload = ['error' => $e instanceof RuntimeException ? $e->getMessage() : 'Не удалось получить состояние выгрузки.'];
     }
@@ -51,28 +51,31 @@ if ($request->isPost() && $request->getPost('chestnov_upload') !== null) {
 }
 if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
     $GLOBALS['APPLICATION']->RestartBuffer();
-    header('Content-Type: application/json; charset=UTF-8');
-    header('Cache-Control: no-store');
     try {
         if (!check_bitrix_sessid()) {
             throw new RuntimeException('Сессия истекла. Обновите страницу.');
         }
         $cmd = $request->getPost('chestnov_cloud');
         $root = '/' . Settings::folder($config['folder']);
-        $disk = new Disk($cmd === 'cancel' ? '' : Settings::token($config));
+        $disk = new Disk(in_array($cmd, ['status', 'cancel'], true) ? '' : Settings::token($config));
+        $service = new Download($disk, $root, Backups::directory());
         $catalog = new CloudCopies($disk, $root);
-        if ($cmd === 'list') {
+        if ($cmd === 'status') {
+            $result = $service->status();
+        } elseif ($cmd === 'cancel') {
+            $result = $service->requestCancel((string)$request->getPost('job'));
+        } elseif ($cmd === 'step') {
+            throw new RuntimeException('Обновите страницу для перехода к фоновому скачиванию.');
+        } elseif ($cmd === 'list') {
             $ids = $catalog->folderIds();
-            $result = ['copies' => array_keys($ids), 'ids' => $ids, 'pending' => Download::pending()];
+            $result = ['copies' => array_keys($ids), 'ids' => $ids, 'state' => $service->status()];
         } else {
-            $service = new Download($disk, $root, Backups::directory());
             $db = Application::getConnection();
             $lock = Settings::ID . '.download';
             if (!$db->lock($lock, 0)) {
                 throw new RuntimeException('Идёт другой шаг скачивания. Повторите через несколько секунд.');
             }
             try {
-                $id = (string)$request->getPost('job');
                 if ($cmd === 'trash') {
                     if (!$db->lock(Settings::ID, 0)) {
                         throw new RuntimeException('Агент выполняет шаг выгрузки. Повторите удаление после его завершения.');
@@ -80,6 +83,10 @@ if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
                     try {
                         $folder = (string)$request->getPost('folder');
                         $catalog->moveToTrash($folder, (string)$request->getPost('resource_id'));
+                        $verified = json_decode(Option::get(Settings::ID, 'verified_copy', '[]'), true);
+                        if (($verified['folder'] ?? '') === $folder && $verified['destination'] === UploadJob::destination($config)) {
+                            Option::set(Settings::ID, 'verified_copy', '[]');
+                        }
                         Journal::record('Удаление копии', "Копия $folder перемещена в корзину Яндекс Диска.");
                         $result = ['removed' => $folder];
                     } finally {
@@ -87,9 +94,7 @@ if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
                     }
                 } else {
                     $result = match ($cmd) {
-                        'start' => $service->start((string)$request->getPost('folder')),
-                        'step' => $service->step($id),
-                        'cancel' => $service->cancel($id),
+                        'start' => $service->enqueue((string)$request->getPost('folder'), $config),
                         default => throw new RuntimeException('Неизвестная операция.'),
                     };
                 }
@@ -97,12 +102,14 @@ if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
                 $db->unlock($lock);
             }
         }
-        echo json_encode(['result' => $result], JSON_THROW_ON_ERROR);
+        $payload = ['result' => $result];
     } catch (Throwable $e) {
         $message = $e instanceof RuntimeException || $e instanceof InvalidArgumentException ? $e->getMessage() : 'Не удалось выполнить запрос. Проверьте журнал сервера.';
-        echo json_encode(['error' => $message], JSON_INVALID_UTF8_SUBSTITUTE);
+        $payload = ['error' => $message];
     }
-    exit;
+    $response = new Json($payload);
+    $response->addHeader('Cache-Control', 'no-store');
+    Application::getInstance()->end(0, $response);
 }
 $displayActive = $active;
 $notice = '';
@@ -146,6 +153,7 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
                 $display['secret'] = Settings::seal($newToken);
             }
             $display['interval'] = $request->getPost('interval');
+            $display['freshHours'] = $request->getPost('fresh_hours') ?? $config['freshHours'];
             $display['keep'] = $request->getPost('keep');
             $display['unlimited'] = $request->getPost('unlimited') === 'Y';
             if ($action === 'probe') {
@@ -154,6 +162,10 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
                 $notice = 'Подключение работает. Запись в папку разрешена. Данные формы ещё не сохранены.';
             } else {
                 $display['interval'] = filter_var($display['interval'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 35791394]]);
+                $display['freshHours'] = filter_var($display['freshHours'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 87600]]);
+                if (!$display['freshHours']) {
+                    throw new RuntimeException('Порог свежести должен быть от 1 до 87600 часов.');
+                }
                 $display['keep'] = $display['unlimited'] ? $config['keep'] : filter_var($display['keep'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1]]);
                 if (!$display['interval'] || !$display['keep']) {
                     throw new RuntimeException('Введите положительные целые значения интервала и количества копий.');
@@ -192,6 +204,7 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
     ['DIV' => 'chestnov_backup_cloud', 'TAB' => 'Копии на Диске', 'TITLE' => 'Скачивание и восстановление резервных копий'],
 ]);
 $upload = UploadJob::view(UploadJob::read(), $active);
+$health = UploadJob::health($config);
 ?>
 <style>
 .chestnov-journal-pager {
@@ -281,6 +294,13 @@ $upload = UploadJob::view(UploadJob::read(), $active);
         <td><input id="chestnov-interval" type="number" name="interval" min="1" value="<?= $escape($display['interval']) ?>" style="width: 7em"></td>
     </tr>
     <tr>
+        <td><label for="chestnov-fresh-hours">Предупреждать, если копия старше, часов</label></td>
+        <td><input id="chestnov-fresh-hours" type="number" name="fresh_hours" min="1" max="87600" value="<?= $escape($display['freshHours']) ?>" style="width: 7em"></td>
+    </tr>
+    <tr><td>Последняя проверенная копия на Диске</td>
+        <td><span id="chestnov-copy-health" class="<?= $health['stale'] ? 'adm-info-message adm-info-message-red' : '' ?>"><?= $escape($health['copy']) ?></span></td></tr>
+    <tr><td>Последний запуск агента выгрузки</td><td id="chestnov-agent-seen"><?= $escape($health['agent']) ?></td></tr>
+    <tr>
         <td><label for="chestnov-keep">Количество копий на Диске</label></td>
         <td>
             <input id="chestnov-keep" type="number" name="keep" min="1" value="<?= $escape($display['keep']) ?>" style="width: 7em">
@@ -294,6 +314,7 @@ $upload = UploadJob::view(UploadJob::read(), $active);
         <td>
             <div id="chestnov-upload-message" role="status"><?= $escape($upload['message']) ?></div>
             <div id="chestnov-upload-copy"><?= $escape($upload['archive']) ?></div>
+            <div id="chestnov-upload-details"><?= $escape($upload['telemetry']) ?></div>
             <div id="chestnov-upload-meter" <?= $upload['total'] ? '' : 'style="display:none"' ?>>
                 <progress aria-label="Передано на Яндекс Диск" max="100" value="<?= $upload['percent'] ?>"></progress>
                 <span><?= $upload['percent'] ?>%</span>
@@ -371,6 +392,11 @@ $upload = UploadJob::view(UploadJob::read(), $active);
             if (current !== sequence) return;
             if (!response.ok || result.error) throw new Error(result.error || 'Ошибка связи с сайтом.');
             const state = result.upload;
+            const health = document.getElementById('chestnov-copy-health');
+            health.textContent = result.health.copy;
+            health.className = result.health.stale ? 'adm-info-message adm-info-message-red' : '';
+            document.getElementById('chestnov-agent-seen').textContent = result.health.agent;
+            document.getElementById('chestnov-upload-details').textContent = state.telemetry;
             const mib = bytes => (bytes / 1048576).toLocaleString('ru', {maximumFractionDigits: 1});
             document.getElementById('chestnov-upload-message').textContent = state.message;
             document.getElementById('chestnov-upload-copy').textContent = state.archive;

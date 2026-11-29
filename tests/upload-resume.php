@@ -81,6 +81,12 @@ namespace {
         };
     };
     $disk = new Disk('test');
+    MockRequest::$script = [static function ($request): string {
+        verify(parse_url($request->address, PHP_URL_PATH) === '/v1/disk', 'quota request targets the disk');
+        $request->code = 200;
+        return '{"total_space":10737418240,"used_space":4294967296}';
+    }];
+    verify($disk->freeBytes() === 6442450944, 'free space uses 64-bit account quota');
     $disk->trackUpload(null, $remember);
     MockRequest::$script = [$issueLink, $firstPut];
     try { $disk->upload($path, $stream, $size); throw new LogicException('expected timeout'); }

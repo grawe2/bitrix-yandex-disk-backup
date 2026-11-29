@@ -44,6 +44,7 @@ final class Agent
 
     public static function run(?Disk $disk = null): string
     {
+        Option::set(Settings::ID, 'agent_seen', (string)time());
         $settings = Settings::read();
         $GLOBALS['pPERIOD'] = $settings['interval'] * 60;
         if (!self::isActive() || $settings['secret'] === '') {
