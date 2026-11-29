@@ -32,8 +32,12 @@ class chestnov_yadiskbackup extends CModule
         if (!$GLOBALS['USER']->IsAdmin()) {
             return;
         }
-        if (PHP_VERSION_ID < 80300 || PHP_INT_SIZE < 8 || !extension_loaded('curl') || !extension_loaded('openssl')) {
-            $GLOBALS['APPLICATION']->ThrowException('Требуется 64-битный PHP 8.3+ с расширениями cURL и OpenSSL.');
+        if (PHP_VERSION_ID < 80200) {
+            $this->showInstallError(Loc::getMessage('CHESTNOV_YADISK_PHP_VERSION', ['#VERSION#' => PHP_VERSION]));
+            return;
+        }
+        if (PHP_INT_SIZE < 8 || !extension_loaded('curl') || !extension_loaded('openssl')) {
+            $this->showInstallError(Loc::getMessage('CHESTNOV_YADISK_PHP_RUNTIME'));
             return;
         }
         ModuleManager::registerModule($this->MODULE_ID);
@@ -45,8 +49,16 @@ class chestnov_yadiskbackup extends CModule
             }
         } catch (Throwable $e) {
             $this->DoUninstall();
-            $GLOBALS['APPLICATION']->ThrowException('Не удалось установить модуль. Проверьте доступ к базе и списку агентов.');
+            $this->showInstallError(Loc::getMessage('CHESTNOV_YADISK_REGISTRATION_ERROR'));
         }
+    }
+
+    private function showInstallError(string $message): void
+    {
+        $application = $GLOBALS['APPLICATION'];
+        $application->ThrowException($message);
+        // IncludeAdminFile завершает запрос до редиректа Marketplace с result=OK.
+        $application->IncludeAdminFile($this->MODULE_NAME, __DIR__ . '/warning.php');
     }
 
     public function DoUninstall(): void

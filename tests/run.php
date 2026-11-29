@@ -41,8 +41,13 @@ namespace Bitrix\Main {
 }
 namespace Bitrix\Main\Localization {
     class Loc {
-        public static function loadMessages($file) {}
-        public static function getMessage($key) { return $key; }
+        private static array $messages = [];
+        public static function loadMessages($file) {
+            $MESS = [];
+            require dirname($file, 2) . '/lang/ru/install/index.php';
+            self::$messages = $MESS;
+        }
+        public static function getMessage($key, $values = []) { return strtr(self::$messages[$key], $values); }
     }
 }
 namespace {
@@ -64,6 +69,9 @@ namespace {
         public static function RemoveModuleAgents($module) { self::$rows = []; }
     }
     const B_PROLOG_INCLUDED = true;
+    class CAdminMessage {
+        public static function ShowMessage(array $message) { echo $message['MESSAGE']; }
+    }
     function bitrix_sessid_post() { return ''; }
     function check_bitrix_sessid() { return !empty(\Bitrix\Main\Context::$post['valid_session']); }
     function optionsPage(string $moduleDir, array $post): string {
@@ -120,6 +128,21 @@ namespace {
         $GLOBALS['USER'] = new class { public function IsAdmin() { return true; } };
         require "$moduleDir/install/index.php";
         $installer = new chestnov_yadiskbackup();
+        if (PHP_VERSION_ID < 80200) {
+            $GLOBALS['APPLICATION'] = new class {
+                private string $message;
+                public function ThrowException($message) { $this->message = $message; }
+                public function GetException() { return $this; }
+                public function GetString() { return $this->message; }
+                public function IncludeAdminFile($title, $path) { include $path; }
+            };
+            ob_start();
+            $installer->DoInstall();
+            $warning = ob_get_clean();
+            check(str_contains($warning, PHP_VERSION) && str_contains($warning, 'PHP 8.2'), 'installer displays actual and required PHP versions');
+            check(!ModuleManager::$installed && !CAgent::$rows && !EventManager::$events, 'old PHP leaves module unregistered');
+            return;
+        }
         $installer->DoInstall();
         check(ModuleManager::$installed && count(EventManager::$events) === 2 && count(CAgent::$rows) === 1, 'installation registers agent and completion observers');
         Agent::schedule(900);
