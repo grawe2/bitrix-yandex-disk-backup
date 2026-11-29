@@ -56,6 +56,7 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
                     throw new RuntimeException('Введите положительные целые значения интервала и количества копий.');
                 }
                 $db = Application::getConnection();
+                $display['active'] = $displayActive;
                 $db->startTransaction();
                 try {
                     Agent::schedule($display['interval'] * 60, active: $displayActive);

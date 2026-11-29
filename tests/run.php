@@ -161,7 +161,10 @@ namespace {
             public function commitTransaction() {}
             public function rollbackTransaction() {}
         };
-        check(Agent::execute([])[1] === 'Выгрузка уже выполняется.', 'concurrent transfer excluded');
+        \Bitrix\Main\Config\Option::set(Settings::ID, 'settings', '{"interval":30}');
+        check(!Agent::isActive() && str_contains(Agent::execute([])[1], 'Модуль выключен'), 'legacy active agent requires explicit activation');
+        check((bool)preg_match('/id="chestnov-active"[^>]*>/',
+            optionsPage($moduleDir, []), $checkbox) && !str_contains($checkbox[0], 'checked'), 'legacy settings render the activation checkbox unchecked');
         $token = 'test-only-token';
         $encrypted = Settings::seal($token);
         check($encrypted !== $token && Settings::token(['secret' => $encrypted]) === $token, 'token encryption roundtrip');
@@ -171,6 +174,7 @@ namespace {
         check(str_contains($html, 'Настройки сохранены') && !str_contains($html, $token)
             && Settings::read()['keep'] === 4 && CAgent::$rows[1]['AGENT_INTERVAL'] === 1800, 'settings page saves encrypted token, retention and interval');
         $html = optionsPage($moduleDir, ['chestnov_action' => 'send', 'valid_session' => true]);
+        check(Agent::isActive() && Agent::execute([])[1] === 'Выгрузка уже выполняется.', 'explicit activation enables transfers with concurrency protection');
         check(str_contains($html, 'Выгрузка уже выполняется.'), 'manual button uses the shared transfer lock');
         $toggle = $form;
         unset($toggle['active']);

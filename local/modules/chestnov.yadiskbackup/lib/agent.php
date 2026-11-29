@@ -20,7 +20,7 @@ final class Agent
 
     public static function isActive(): bool
     {
-        return (self::find()['ACTIVE'] ?? 'N') === 'Y';
+        return Settings::read()['active'] === true && (self::find()['ACTIVE'] ?? 'N') === 'Y';
     }
 
     // Продолжение передачи меняет только расписание, сохраняя выбор администратора.
