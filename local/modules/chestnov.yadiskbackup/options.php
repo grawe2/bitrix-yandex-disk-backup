@@ -19,6 +19,7 @@ if ($config['folder'] === '') {
 }
 $display = $config;
 $notice = '';
+$noticeIsError = false;
 $escape = static fn(mixed $s): string => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
     try {
@@ -28,6 +29,7 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
         $action = $request->getPost('chestnov_action');
         if ($action === 'send') {
             [$done, $notice] = Agent::execute($config);
+            $noticeIsError = str_starts_with($notice, 'Ошибка.');
             if (!$done) {
                 Agent::schedule($config['interval'] * 60, true);
             }
@@ -57,42 +59,93 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
             }
         }
     } catch (Throwable $e) {
+        $noticeIsError = true;
         $notice = $e instanceof RuntimeException || $e instanceof InvalidArgumentException ? $e->getMessage() : 'Не удалось выполнить операцию.';
     }
 }
+$tabs = new CAdminTabControl('chestnovBackupTabs', [
+    ['DIV' => 'chestnov_backup_options', 'TAB' => 'Настройки', 'TITLE' => 'Резервные копии на Яндекс Диске'],
+]);
 ?>
 <form method="post" id="chestnov-backup-settings">
     <?= bitrix_sessid_post() ?>
-    <p><label>Токен Яндекс Диска<br><input type="password" name="token" size="55" autocomplete="new-password" placeholder="<?= $config['secret'] ? 'Токен сохранён. Введите новый для замены' : 'OAuth-токен' ?>"></label></p>
-    <p><label>Папка на Диске<br><input type="text" name="folder" value="<?= $escape($display['folder']) ?>" size="55"></label>
-        <button type="submit" name="chestnov_action" value="probe" formnovalidate>Проверить подключение</button></p>
-    <p id="chestnov-backup-notice" role="status"><?= $escape($notice) ?></p>
-    <p><label>Интервал проверки, минут<br><input type="number" min="1" name="interval" value="<?= $escape($display['interval']) ?>"></label></p>
-    <p><label>Сколько копий хранить<br><input type="number" min="1" name="keep" value="<?= $escape($display['keep']) ?>"></label>
-        <label><input type="checkbox" name="unlimited" value="Y" <?= $display['unlimited'] ? 'checked' : '' ?>> Без ограничений</label></p>
-    <button type="submit" name="chestnov_action" value="save" class="adm-btn-save">Сохранить</button>
-    <button type="submit" name="chestnov_action" value="send" formnovalidate>Выгрузить последнюю копию</button>
-    <p>Последняя операция: <?= $escape(Option::get(Settings::ID, 'status', 'Выгрузка ещё не запускалась.')) ?></p>
+    <?php $tabs->Begin(); $tabs->BeginNextTab(); ?>
+    <tr class="heading"><td colspan="2">Подключение к Яндекс Диску</td></tr>
+    <tr>
+        <td width="40%"><label for="chestnov-token">OAuth-токен</label></td>
+        <td width="60%"><input id="chestnov-token" type="password" name="token" size="36" autocomplete="new-password" placeholder="<?= $config['secret'] ? 'Токен сохранён' : '' ?>"></td>
+    </tr>
+    <tr>
+        <td><label for="chestnov-folder">Папка на Диске</label></td>
+        <td><input id="chestnov-folder" type="text" name="folder" size="36" value="<?= $escape($display['folder']) ?>"></td>
+    </tr>
+    <tr>
+        <td></td>
+        <td><button class="adm-btn" type="submit" name="chestnov_action" value="probe" formnovalidate>Проверить подключение</button>
+            <div id="chestnov-backup-feedback" class="adm-info-message-wrap" role="status" <?= $notice === '' ? 'hidden' : '' ?>>
+                <div id="chestnov-backup-notice" class="adm-info-message<?= $noticeIsError ? ' adm-info-message-red' : '' ?>"><?= $escape($notice) ?></div>
+            </div>
+        </td>
+    </tr>
+    <tr class="heading"><td colspan="2">Расписание и хранение</td></tr>
+    <tr>
+        <td><label for="chestnov-interval">Интервал проверки, минут</label></td>
+        <td><input id="chestnov-interval" type="number" name="interval" min="1" value="<?= $escape($display['interval']) ?>" style="width: 7em"></td>
+    </tr>
+    <tr>
+        <td><label for="chestnov-keep">Количество копий на Диске</label></td>
+        <td>
+            <input id="chestnov-keep" type="number" name="keep" min="1" value="<?= $escape($display['keep']) ?>" style="width: 7em">
+            <input id="chestnov-unlimited" type="checkbox" name="unlimited" value="Y" <?= $display['unlimited'] ? 'checked' : '' ?>>
+            <label for="chestnov-unlimited">Без ограничений</label>
+        </td>
+    </tr>
+    <tr class="heading"><td colspan="2">Ручная выгрузка</td></tr>
+    <tr>
+        <td>Последняя операция</td>
+        <td><?= $escape(Option::get(Settings::ID, 'status', 'Выгрузка ещё не запускалась.')) ?></td>
+    </tr>
+    <tr>
+        <td></td>
+        <td><button class="adm-btn" type="submit" name="chestnov_action" value="send" formnovalidate>Выгрузить последнюю копию</button></td>
+    </tr>
+    <?php $tabs->Buttons(); ?>
+    <button type="submit" name="chestnov_action" value="save" class="adm-btn adm-btn-save">Сохранить</button>
+    <?php $tabs->End(); ?>
 </form>
 <script>
-document.getElementById('chestnov-backup-settings').addEventListener('submit', async function (event) {
-    const button = event.submitter;
-    if (button?.value !== 'probe') return;
-    event.preventDefault();
-    const body = new FormData(this);
-    body.set(button.name, button.value);
-    const notice = document.getElementById('chestnov-backup-notice');
-    button.disabled = true;
-    notice.textContent = 'Проверяем запись на Диск…';
-    try {
-        const response = await fetch(this.action || location.href, {method: 'POST', body});
-        const page = new DOMParser().parseFromString(await response.text(), 'text/html');
-        const result = page.getElementById('chestnov-backup-notice');
-        notice.textContent = response.ok && result ? result.textContent : 'Проверка не завершена. Обновите страницу и проверьте авторизацию.';
-    } catch {
-        notice.textContent = 'Нет связи с сервером сайта.';
-    } finally {
-        button.disabled = false;
+(() => {
+    const backupForm = document.getElementById('chestnov-backup-settings');
+    const retentionLimit = backupForm.elements.keep;
+    const unlimitedRetention = backupForm.elements.unlimited;
+    function updateRetentionField() {
+        retentionLimit.disabled = unlimitedRetention.checked;
     }
-});
+    unlimitedRetention.addEventListener('change', updateRetentionField);
+    updateRetentionField();
+    backupForm.addEventListener('submit', async function (event) {
+        const button = event.submitter;
+        if (button?.value !== 'probe') return;
+        event.preventDefault();
+        const body = new FormData(this);
+        body.set(button.name, button.value);
+        const notice = document.getElementById('chestnov-backup-notice');
+        document.getElementById('chestnov-backup-feedback').hidden = false;
+        notice.classList.remove('adm-info-message-red');
+        button.disabled = true;
+        notice.textContent = 'Проверяем запись на Диск…';
+        try {
+            const response = await fetch(this.action || location.href, {method: 'POST', body});
+            const page = new DOMParser().parseFromString(await response.text(), 'text/html');
+            const result = page.getElementById('chestnov-backup-notice');
+            notice.classList.toggle('adm-info-message-red', !response.ok || !result || result.classList.contains('adm-info-message-red'));
+            notice.textContent = response.ok && result ? result.textContent : 'Проверка не завершена. Обновите страницу и проверьте авторизацию.';
+        } catch {
+            notice.classList.add('adm-info-message-red');
+            notice.textContent = 'Нет связи с сервером сайта.';
+        } finally {
+            button.disabled = false;
+        }
+    });
+})();
 </script>

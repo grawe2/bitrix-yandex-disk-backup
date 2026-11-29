@@ -72,6 +72,13 @@ namespace {
     class CAdminMessage {
         public static function ShowMessage(array $message) { echo $message['MESSAGE']; }
     }
+    class CAdminTabControl {
+        public function __construct(string $name, array $tabs) {}
+        public function Begin() {}
+        public function BeginNextTab() { echo '<table>'; }
+        public function Buttons() { echo '</table>'; }
+        public function End() {}
+    }
     function bitrix_sessid_post() { return ''; }
     function check_bitrix_sessid() { return !empty(\Bitrix\Main\Context::$post['valid_session']); }
     function optionsPage(string $moduleDir, array $post): string {
