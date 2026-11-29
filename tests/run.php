@@ -25,6 +25,8 @@ namespace Bitrix\Main {
         public static object $connection;
         public static function getDocumentRoot() { return self::$root; }
         public static function getConnection() { return self::$connection; }
+        public static function getInstance() { return new self; }
+        public function end($status, $response) { throw new \TestJsonSent(json_encode($response->payload, JSON_THROW_ON_ERROR)); }
     }
     class Loader { public static function includeModule($id) { return true; } }
     class ModuleManager {
@@ -37,6 +39,12 @@ namespace Bitrix\Main {
         public static function getInstance() { return new self; }
         public function registerEventHandlerCompatible($from, $event, $id, $class, $method) { self::$events[$event] = $method; }
         public function unRegisterEventHandler($from, $event, $id, $class, $method) { unset(self::$events[$event]); }
+    }
+}
+namespace Bitrix\Main\Engine\Response {
+    class Json {
+        public function __construct(public array $payload) {}
+        public function addHeader($name, $value) {}
     }
 }
 namespace Bitrix\Main\Diag {
@@ -73,7 +81,7 @@ namespace Bitrix\Main\Localization {
     }
 }
 namespace {
-    use Chestnov\YaDiskBackup\{Agent, Backups, CloudCopies, Disk, Download, Settings, Transfer};
+    use Chestnov\YaDiskBackup\{Agent, Backups, CloudCopies, Disk, Download, Settings, Transfer, UploadJob};
     use Bitrix\Main\{Application, EventManager, ModuleManager};
 
     class CModule {
@@ -103,11 +111,21 @@ namespace {
     }
     function bitrix_sessid_post() { return ''; }
     function check_bitrix_sessid() { return !empty(\Bitrix\Main\Context::$post['valid_session']); }
+    class TestJsonSent extends RuntimeException {}
     function optionsPage(string $moduleDir, array $post): string {
         \Bitrix\Main\Context::$post = $post;
         ob_start();
-        include "$moduleDir/options.php";
-        return ob_get_clean();
+        try {
+            include "$moduleDir/options.php";
+            return ob_get_contents();
+        } finally {
+            ob_end_clean();
+        }
+    }
+    function uploadRequest(string $moduleDir, array $post): array {
+        try { optionsPage($moduleDir, $post); }
+        catch (TestJsonSent $sent) { return json_decode($sent->getMessage(), true, 512, JSON_THROW_ON_ERROR); }
+        throw new RuntimeException('missing JSON response');
     }
     function ConvertTimeStamp($time, $format) { return date('Y-m-d H:i:s', $time); }
     function check(bool $ok, string $label): void {
@@ -116,13 +134,14 @@ namespace {
     }
 
     $moduleDir = dirname(__DIR__) . '/local/modules/chestnov.yadiskbackup';
-    foreach (['disk', 'backups', 'cloudcopies', 'download', 'settings', 'transfer', 'journal', 'agent'] as $name) { require "$moduleDir/lib/$name.php"; }
+    foreach (['disk', 'backups', 'cloudcopies', 'download', 'settings', 'transfer', 'journal', 'uploadjob', 'agent'] as $name) { require "$moduleDir/lib/$name.php"; }
 
     class MemoryDisk extends Disk {
         public array $nodes = [];
         public array $sent = [];
         public bool $interrupt = false;
         public array $contents = [];
+        public ?Closure $observeUpload = null;
         public function __construct() {}
         public function mkdir(string $path): void {
             $this->nodes[$path] = ['type' => 'dir', 'resource_id' => uniqid(), 'name' => basename($path)];
@@ -131,10 +150,14 @@ namespace {
         public function tag(string $path, array $properties): void {
             $this->nodes[$path]['custom_properties'] = $properties + ($this->nodes[$path]['custom_properties'] ?? []);
         }
-        public function upload(string $path, $stream, int $size): void {
+        public function upload(string $path, $stream, int $size, ?Closure $progress = null): void {
             if ($this->interrupt) { throw new RuntimeException('simulated interruption'); }
             $hash = hash_init('sha256');
-            $bytes = hash_update_stream($hash, $stream);
+            $bytes = hash_update_stream($hash, $stream, intdiv($size, 2));
+            if ($progress) { $progress($bytes); }
+            if ($this->observeUpload) { ($this->observeUpload)(); }
+            $bytes += hash_update_stream($hash, $stream);
+            if ($progress) { $progress($bytes); }
             if ($bytes !== $size) { throw new RuntimeException('stream size mismatch'); }
             $this->nodes[$path] = ['type' => 'file', 'name' => basename($path), 'size' => $bytes, 'sha256' => hash_final($hash)];
             $this->sent[] = $path;
@@ -178,12 +201,24 @@ namespace {
             return;
         }
         $installer->DoInstall();
+        $GLOBALS['APPLICATION'] = new class { public function RestartBuffer() {} };
         check(ModuleManager::$installed && count(EventManager::$events) === 2 && count(CAgent::$rows) === 1, 'installation registers agent and completion observers');
         check(!Agent::isActive() && str_contains(Agent::execute([])[1], 'Модуль выключен'), 'fresh install starts with transfers disabled');
         Agent::schedule(900, active: true);
         check(CAgent::$rows[1]['AGENT_INTERVAL'] === 900 && count(CAgent::$rows) === 1, 'interval updates existing agent');
         Application::$connection = new class {
-            public function lock($name, $seconds) { return false; }
+            public bool $available = false;
+            public function lock($name, $seconds) {
+                if (!$this->available) { return false; }
+                $this->available = false;
+                return true;
+            }
+            public function unlock($name) { $this->available = true; }
+            public function query($sql) { return $this; }
+            public function fetch() {
+                $value = \Bitrix\Main\Config\Option::get(Settings::ID, 'upload_job', '');
+                return $value === '' ? false : ['VALUE' => $value];
+            }
             public function startTransaction() {}
             public function commitTransaction() {}
             public function rollbackTransaction() {}
@@ -224,11 +259,13 @@ namespace {
         $rows = $journal::recent();
         check(count($rows) === 2 && $rows[0]['ITEM_ID'] === 'Проверка подключения' && $rows[0]['SEVERITY'] === 'ERROR'
             && !str_contains(serialize($rows), $token), 'enabled journal records failed probes without credentials');
-        Agent::run();
+        Application::$connection->available = true;
+        Agent::run(new MemoryDisk());
         optionsPage($moduleDir, ['chestnov_action' => 'send', 'valid_session' => true]);
         $rows = $journal::recent();
         check($rows[0]['ITEM_ID'] === 'Ручная выгрузка' && $rows[1]['ITEM_ID'] === 'Агент', 'journal distinguishes agent and manual operations');
-        optionsPage($moduleDir, $form + ['valid_session' => true]);
+        check(UploadJob::read()['state'] === 'queued', 'manual request persists a queue entry before any archive exists');
+        optionsPage($moduleDir, array_replace($form, ['token' => 'changed-test-token', 'valid_session' => true]));
         $html = optionsPage($moduleDir, $probe);
         check(!Settings::read()['logging'] && $journal::recent() === $rows && str_contains($html, 'Ведение журнала выключено'),
             'disabling the journal stops new entries and preserves history');
@@ -323,6 +360,38 @@ namespace {
         check($source['fingerprint'] === $changed['fingerprint']
             && $disk->nodes["$path/$small.1"]['sha256'] === hash('sha256', 'second')
             && count($cloud->copies()) === 3, 'changed content with identical names, sizes and timestamps preserves both backups');
+        Backups::recordSuccess(['arc_name' => "$dir/$small"]);
+        $background = new MemoryDisk();
+        Agent::run($background);
+        check(UploadJob::read()['state'] === 'error' && !$background->sent, 'changed destination releases pending job without uploading');
+        $denied = uploadRequest($moduleDir, ['chestnov_upload' => 'start']);
+        check(isset($denied['error']) && UploadJob::read()['state'] === 'error', 'upload endpoint rejects an invalid session');
+        $queued = uploadRequest($moduleDir, ['chestnov_upload' => 'start', 'valid_session' => true]);
+        check($queued['upload']['busy'] && $queued['upload']['state'] === 'queued', 'start endpoint returns queued state immediately');
+        check(UploadJob::read()['state'] === 'queued' && !$background->sent
+            && str_contains(Agent::execute(Settings::read())[1], 'уже выполняется'), 'repeated manual enqueue keeps one waiting job');
+        $background->observeUpload = static function () use ($moduleDir): void {
+            $view = uploadRequest($moduleDir, ['chestnov_upload' => 'status', 'valid_session' => true])['upload'];
+            check($view['busy'] && $view['percent'] > 0 && $view['percent'] < 100
+                && str_contains(optionsPage($moduleDir, []), 'value="' . $view['percent'] . '"'),
+                'a freshly opened page displays live progress within a volume');
+            check(str_contains(Agent::execute(Settings::read())[1], 'уже выполняется'), 'in-flight transfer rejects a second launch');
+        };
+        Agent::run($background);
+        $waiting = UploadJob::read();
+        check($waiting['state'] === 'running' && $waiting['source'] === 'Ручная выгрузка' && $waiting['archive'] === $small
+            && $waiting['bytes'] === filesize("$dir/$small") && $GLOBALS['pPERIOD'] === 15, 'worker checkpoints progress and schedules continuation');
+        check(str_contains(Agent::execute(Settings::read())[1], 'уже выполняется') && UploadJob::read() === $waiting,
+            'queued archive stays reserved between worker runs');
+        file_put_contents("$dir/site_20261130_080000_new.tar", 'new archive');
+        Backups::recordSuccess(['arc_name' => "$dir/site_20261130_080000_new.tar"]);
+        $background->observeUpload = null;
+        Agent::run($background);
+        $finishedUpload = UploadJob::view(UploadJob::read(), true);
+        check(!$finishedUpload['busy'] && $finishedUpload['percent'] === 100 && $finishedUpload['archive'] === $small
+            && count($background->sent) === 2, 'agent completes the pinned backup after closing the page despite a newer archive');
+        Agent::run($background);
+        check(UploadJob::read()['source'] === 'Агент' && count($background->sent) === 3, 'scheduled upload acquires the slot after completion');
         $installer->DoUninstall();
         check(!ModuleManager::$installed && !EventManager::$events && !CAgent::$rows, 'uninstallation cleans registration');
         echo 'Peak memory: ' . memory_get_peak_usage(true) . " bytes\n";

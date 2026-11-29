@@ -10,7 +10,7 @@ final class Transfer
     public function __construct(private readonly Disk $disk, private readonly string $owner) {}
 
     // Каждый вызов передаёт максимум один том. Подтверждённый прогресс хранится на Диске.
-    public function step(string $root, string $directory, array $copy, ?int $limit): array
+    public function step(string $root, string $directory, array $copy, ?int $limit, ?\Closure $progress = null): array
     {
         $this->disk->ensureRoot($root);
         $hashes = [];
@@ -48,11 +48,13 @@ final class Transfer
         }
         $uploaded = false;
         $total = count($copy['parts']);
+        $confirmed = 0;
         foreach ($copy['parts'] as $index => $part) {
             $remote = $path . '/' . $part['name'];
             $info = $this->disk->info($remote);
             if (($info['type'] ?? '') === 'file' && ($info['size'] ?? null) === $part['size']
                 && ($info['sha256'] ?? '') === $localHash($part)) {
+                $confirmed += $part['size'];
                 continue;
             }
             if ($uploaded) {
@@ -67,7 +69,8 @@ final class Transfer
                 if ($stat['size'] !== $part['size'] || $stat['mtime'] !== $part['mtime']) {
                     throw new RuntimeException('Локальный архив изменился. Повторите проверку.');
                 }
-                $this->disk->upload($remote, $stream, $part['size']);
+                $onBytes = $progress === null ? null : static fn(int $sent) => $progress($confirmed + $sent, $index + 1);
+                $this->disk->upload($remote, $stream, $part['size'], $onBytes);
             } finally {
                 fclose($stream);
             }
@@ -76,6 +79,10 @@ final class Transfer
                 throw new RuntimeException('Диск не подтвердил размер и SHA-256 загруженного тома.');
             }
             $uploaded = true;
+            $confirmed += $part['size'];
+            if ($progress !== null) {
+                $progress($confirmed, $index + 1);
+            }
         }
         $this->checkSource($directory, $copy);
         $expected = array_column($copy['parts'], 'name');

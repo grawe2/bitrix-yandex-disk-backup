@@ -4,6 +4,7 @@ declare(strict_types=1);
 use Bitrix\Main\Config\Option;
 use Bitrix\Main\Application;
 use Bitrix\Main\Context;
+use Bitrix\Main\Engine\Response\Json;
 use Bitrix\Main\Loader;
 use Chestnov\YaDiskBackup\Agent;
 use Chestnov\YaDiskBackup\Disk;
@@ -12,6 +13,7 @@ use Chestnov\YaDiskBackup\CloudCopies;
 use Chestnov\YaDiskBackup\Backups;
 use Chestnov\YaDiskBackup\Journal;
 use Chestnov\YaDiskBackup\Settings;
+use Chestnov\YaDiskBackup\UploadJob;
 
 if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['USER']->IsAdmin()) {
     return;
@@ -24,6 +26,27 @@ if ($config['folder'] === '') {
 }
 $display = $config;
 $active = Agent::isActive();
+if ($request->isPost() && $request->getPost('chestnov_upload') !== null) {
+    $GLOBALS['APPLICATION']->RestartBuffer();
+    try {
+        if (!check_bitrix_sessid()) {
+            throw new RuntimeException('Сессия истекла. Обновите страницу.');
+        }
+        $command = $request->getPost('chestnov_upload');
+        $notice = '';
+        if ($command === 'start') {
+            $notice = Agent::enqueue($config);
+        } elseif ($command !== 'status') {
+            throw new RuntimeException('Неизвестная операция.');
+        }
+        $payload = ['upload' => UploadJob::view(UploadJob::read(), $active), 'notice' => $notice];
+    } catch (Throwable $e) {
+        $payload = ['error' => $e instanceof RuntimeException ? $e->getMessage() : 'Не удалось получить состояние выгрузки.'];
+    }
+    $response = new Json($payload);
+    $response->addHeader('Cache-Control', 'no-store');
+    Application::getInstance()->end(0, $response);
+}
 if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
     $GLOBALS['APPLICATION']->RestartBuffer();
     header('Content-Type: application/json; charset=UTF-8');
@@ -75,11 +98,8 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
         }
         $action = $request->getPost('chestnov_action');
         if ($action === 'send') {
-            [$done, $notice] = Agent::execute($config);
+            $notice = Agent::enqueue($config);
             $noticeIsError = str_starts_with($notice, 'Ошибка.');
-            if (!$done) {
-                Agent::schedule($config['interval'] * 60, true);
-            }
         } elseif (in_array($action, ['save', 'probe'], true)) {
             $displayActive = $request->getPost('active') === 'Y';
             $display['logging'] = $request->getPost('logging') === 'Y';
@@ -105,7 +125,7 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
                 $display['active'] = $displayActive;
                 $db->startTransaction();
                 try {
-                    Agent::schedule($display['interval'] * 60, active: $displayActive);
+                    Agent::schedule($display['interval'] * 60, soon: $displayActive && UploadJob::pending(UploadJob::read()), active: $displayActive);
                     Option::set(Settings::ID, 'settings', json_encode($display, JSON_THROW_ON_ERROR));
                     $db->commitTransaction();
                 } catch (Throwable $e) {
@@ -134,6 +154,7 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
     ['DIV' => 'chestnov_backup_journal', 'TAB' => 'Журнал', 'TITLE' => 'Журнал операций'],
     ['DIV' => 'chestnov_backup_cloud', 'TAB' => 'Копии на Диске', 'TITLE' => 'Скачивание и восстановление резервных копий'],
 ]);
+$upload = UploadJob::view(UploadJob::read(), $active);
 ?>
 <form method="post" id="chestnov-backup-settings">
     <?= bitrix_sessid_post() ?>
@@ -176,14 +197,23 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
             <label for="chestnov-unlimited">Без ограничений</label>
         </td>
     </tr>
-    <tr class="heading"><td colspan="2">Ручная выгрузка</td></tr>
+    <tr class="heading"><td colspan="2">Выгрузка на Яндекс Диск</td></tr>
     <tr>
-        <td>Последняя операция</td>
-        <td><?= $escape(Option::get(Settings::ID, 'status', 'Выгрузка ещё не запускалась.')) ?></td>
+        <td>Состояние выгрузки</td>
+        <td>
+            <div id="chestnov-upload-message" role="status"><?= $escape($upload['message']) ?></div>
+            <div id="chestnov-upload-copy"><?= $escape($upload['archive']) ?></div>
+            <div id="chestnov-upload-meter" <?= $upload['total'] ? '' : 'style="display:none"' ?>>
+                <progress aria-label="Передано на Яндекс Диск" max="100" value="<?= $upload['percent'] ?>"></progress>
+                <span><?= $upload['percent'] ?>%</span>
+            </div>
+        </td>
     </tr>
     <tr>
         <td></td>
-        <td><button class="adm-btn" type="submit" name="chestnov_action" value="send" formnovalidate <?= $active ? '' : 'disabled' ?>>Выгрузить последнюю копию</button></td>
+        <td><button class="adm-btn" type="submit" name="chestnov_action" value="send" formnovalidate <?= $active && !$upload['busy'] ? '' : 'disabled' ?>>Выгрузить последнюю копию</button>
+            <div id="chestnov-upload-notice" role="status"></div>
+        </td>
     </tr>
     <?php $tabs->BeginNextTab(); ?>
     <tr><td colspan="2"><div id="chestnov-journal-entries">
@@ -222,6 +252,49 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
 <script>
 (() => {
     const backupForm = document.getElementById('chestnov-backup-settings');
+    const send = backupForm.querySelector('button[value="send"]');
+    const meter = document.getElementById('chestnov-upload-meter');
+    const uploadNotice = document.getElementById('chestnov-upload-notice');
+    let poll;
+    let sequence = 0;
+    async function updateUpload(command = 'status') {
+        const current = ++sequence;
+        clearTimeout(poll);
+        if (command === 'start') send.disabled = true;
+        let delay = 5000;
+        try {
+            const body = new URLSearchParams({chestnov_upload: command, sessid: BX.bitrix_sessid()});
+            const response = await fetch(location.href, {method: 'POST', body, cache: 'no-store'});
+            const result = await response.json();
+            if (current !== sequence) return;
+            if (!response.ok || result.error) throw new Error(result.error || 'Ошибка связи с сайтом.');
+            const state = result.upload;
+            const mib = bytes => (bytes / 1048576).toLocaleString('ru', {maximumFractionDigits: 1});
+            document.getElementById('chestnov-upload-message').textContent = state.message;
+            document.getElementById('chestnov-upload-copy').textContent = state.archive;
+            meter.style.display = state.total ? '' : 'none';
+            meter.querySelector('progress').value = state.percent;
+            meter.querySelector('span').textContent = state.percent + '% · ' + mib(state.bytes) + ' из ' + mib(state.total) + ' МиБ'
+                + (state.volume ? ' · том ' + state.volume + ' из ' + state.volumes : '');
+            send.disabled = !state.active || state.busy;
+            if (command === 'start' || uploadNotice.dataset.failed) {
+                uploadNotice.textContent = result.notice === state.message ? '' : result.notice;
+                delete uploadNotice.dataset.failed;
+            }
+            delay = state.busy && state.active ? 3000 : 15000;
+        } catch (error) {
+            if (current !== sequence) return;
+            uploadNotice.textContent = error instanceof SyntaxError ? 'Обновите страницу и проверьте авторизацию.' : error.message;
+            uploadNotice.dataset.failed = '1';
+        } finally {
+            if (current === sequence && !document.hidden) poll = setTimeout(updateUpload, delay);
+        }
+    }
+    document.addEventListener('visibilitychange', () => {
+        clearTimeout(poll);
+        if (!document.hidden) updateUpload();
+    });
+    poll = setTimeout(updateUpload, 3000);
     const retentionLimit = backupForm.elements.keep;
     const unlimitedRetention = backupForm.elements.unlimited;
     function updateRetentionField() {
@@ -231,6 +304,11 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
     updateRetentionField();
     backupForm.addEventListener('submit', async function (event) {
         const button = event.submitter;
+        if (button?.value === 'send') {
+            event.preventDefault();
+            updateUpload('start');
+            return;
+        }
         if (button?.value !== 'probe') return;
         event.preventDefault();
         const body = new FormData(this);

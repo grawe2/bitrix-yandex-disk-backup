@@ -89,7 +89,7 @@ class Disk
         } while ($items && $offset < $page['_embedded']['total']);
     }
 
-    public function upload(string $path, $stream, int $size): void
+    public function upload(string $path, $stream, int $size, ?\Closure $progress = null): void
     {
         $link = $this->request('GET', '/resources/upload', ['path' => $path, 'overwrite' => 'true']);
         $url = parse_url($link['href'] ?? '');
@@ -100,6 +100,13 @@ class Disk
         // Одноразовая ссылка загрузчика не требует OAuth-заголовка.
         curl_setopt_array($curl, [CURLOPT_UPLOAD => true, CURLOPT_INFILE => $stream, CURLOPT_INFILESIZE => $size, CURLOPT_RETURNTRANSFER => true,
             CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_LOW_SPEED_LIMIT => 128, CURLOPT_LOW_SPEED_TIME => 90, CURLOPT_HTTPHEADER => ['Content-Type: application/octet-stream']]);
+        if ($progress !== null) {
+            curl_setopt($curl, CURLOPT_NOPROGRESS, false);
+            curl_setopt($curl, CURLOPT_XFERINFOFUNCTION, static function ($handle, $downloadTotal, $downloaded, $uploadTotal, $uploaded) use ($progress, $size): int {
+                $progress(min($size, (int)$uploaded));
+                return 0;
+            });
+        }
         if (curl_exec($curl) === false) {
             throw new RuntimeException('Передача файла прервана (cURL ' . curl_errno($curl) . ').');
         }
