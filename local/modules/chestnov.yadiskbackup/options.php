@@ -2,6 +2,7 @@
 declare(strict_types=1);
 
 use Bitrix\Main\Config\Option;
+use Bitrix\Main\Application;
 use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\YaDiskBackup\Agent;
@@ -18,6 +19,8 @@ if ($config['folder'] === '') {
     $config['folder'] = (string)parse_url('https://' . $request->getHttpHost(), PHP_URL_HOST);
 }
 $display = $config;
+$active = Agent::isActive();
+$displayActive = $active;
 $notice = '';
 $noticeIsError = false;
 $escape = static fn(mixed $s): string => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
@@ -34,17 +37,17 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
                 Agent::schedule($config['interval'] * 60, true);
             }
         } elseif (in_array($action, ['save', 'probe'], true)) {
+            $displayActive = $request->getPost('active') === 'Y';
             $display['folder'] = Settings::folder((string)$request->getPost('folder'));
             $newToken = trim((string)$request->getPost('token'));
             if ($newToken !== '') {
                 $display['secret'] = Settings::seal($newToken);
             }
-            $token = Settings::token($display);
             $display['interval'] = $request->getPost('interval');
             $display['keep'] = $request->getPost('keep');
             $display['unlimited'] = $request->getPost('unlimited') === 'Y';
             if ($action === 'probe') {
-                (new Disk($token))->probe('/' . $display['folder']);
+                (new Disk(Settings::token($display)))->probe('/' . $display['folder']);
                 $notice = 'Подключение работает. Запись в папку разрешена. Данные формы ещё не сохранены.';
             } else {
                 $display['interval'] = filter_var($display['interval'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 35791394]]);
@@ -52,10 +55,22 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
                 if (!$display['interval'] || !$display['keep']) {
                     throw new RuntimeException('Введите положительные целые значения интервала и количества копий.');
                 }
-                Agent::schedule($display['interval'] * 60);
-                Option::set(Settings::ID, 'settings', json_encode($display, JSON_THROW_ON_ERROR));
+                $db = Application::getConnection();
+                $db->startTransaction();
+                try {
+                    Agent::schedule($display['interval'] * 60, active: $displayActive);
+                    Option::set(Settings::ID, 'settings', json_encode($display, JSON_THROW_ON_ERROR));
+                    $db->commitTransaction();
+                } catch (Throwable $e) {
+                    $db->rollbackTransaction();
+                    throw $e;
+                }
+                $active = $displayActive;
                 $config = $display;
                 $notice = 'Настройки сохранены.';
+                if ($active && $display['secret'] === '') {
+                    $notice .= ' Для выгрузки укажите токен Яндекс Диска.';
+                }
             }
         }
     } catch (Throwable $e) {
@@ -70,6 +85,10 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
 <form method="post" id="chestnov-backup-settings">
     <?= bitrix_sessid_post() ?>
     <?php $tabs->Begin(); $tabs->BeginNextTab(); ?>
+    <tr>
+        <td width="40%"><label for="chestnov-active">Активировать модуль</label></td>
+        <td width="60%"><input id="chestnov-active" type="checkbox" name="active" value="Y" <?= $displayActive ? 'checked' : '' ?>></td>
+    </tr>
     <tr class="heading"><td colspan="2">Подключение к Яндекс Диску</td></tr>
     <tr>
         <td width="40%"><label for="chestnov-token">OAuth-токен</label></td>
@@ -107,7 +126,7 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
     </tr>
     <tr>
         <td></td>
-        <td><button class="adm-btn" type="submit" name="chestnov_action" value="send" formnovalidate>Выгрузить последнюю копию</button></td>
+        <td><button class="adm-btn" type="submit" name="chestnov_action" value="send" formnovalidate <?= $active ? '' : 'disabled' ?>>Выгрузить последнюю копию</button></td>
     </tr>
     <?php $tabs->Buttons(); ?>
     <button type="submit" name="chestnov_action" value="save" class="adm-btn adm-btn-save">Сохранить</button>

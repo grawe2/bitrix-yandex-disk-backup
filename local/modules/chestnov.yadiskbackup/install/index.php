@@ -43,7 +43,7 @@ class chestnov_yadiskbackup extends CModule
         ModuleManager::registerModule($this->MODULE_ID);
         try {
             Loader::includeModule($this->MODULE_ID);
-            Agent::schedule(3600);
+            Agent::schedule(3600, active: false);
             foreach ($this->events() as $event => $method) {
                 EventManager::getInstance()->registerEventHandlerCompatible('main', $event, $this->MODULE_ID, Backups::class, $method);
             }

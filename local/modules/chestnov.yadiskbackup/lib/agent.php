@@ -12,16 +12,30 @@ final class Agent
 {
     private const CALLBACK = '\\Chestnov\\YaDiskBackup\\Agent::run();';
 
-    // CAgent — штатный интерфейс регистрации агента на хитах и cron.
-    public static function schedule(int $seconds, bool $soon = false): void
+    private static function find(): array|false
     {
         $filter = ['MODULE_ID' => Settings::ID, 'NAME' => self::CALLBACK];
-        $agent = \CAgent::GetList([], $filter)->Fetch();
+        return \CAgent::GetList([], $filter)->Fetch();
+    }
+
+    public static function isActive(): bool
+    {
+        return (self::find()['ACTIVE'] ?? 'N') === 'Y';
+    }
+
+    // Продолжение передачи меняет только расписание, сохраняя выбор администратора.
+    public static function schedule(int $seconds, bool $soon = false, ?bool $active = null): void
+    {
+        $agent = self::find();
         $next = ConvertTimeStamp(time() + ($soon ? 10 : $seconds), 'FULL');
         if ($agent) {
-            $ok = \CAgent::Update((int)$agent['ID'], ['AGENT_INTERVAL' => $seconds, 'NEXT_EXEC' => $next]);
+            $fields = ['AGENT_INTERVAL' => $seconds, 'NEXT_EXEC' => $next];
+            if ($active !== null) {
+                $fields['ACTIVE'] = $active ? 'Y' : 'N';
+            }
+            $ok = \CAgent::Update((int)$agent['ID'], $fields);
         } else {
-            $ok = \CAgent::AddAgent(self::CALLBACK, Settings::ID, 'N', $seconds, '', 'Y', $next);
+            $ok = \CAgent::AddAgent(self::CALLBACK, Settings::ID, 'N', $seconds, '', $active ? 'Y' : 'N', $next);
         }
         if (!$ok) {
             throw new RuntimeException('Не удалось сохранить расписание агента.');
@@ -43,6 +57,9 @@ final class Agent
 
     public static function execute(array $settings): array
     {
+        if (!self::isActive()) {
+            return [true, 'Модуль выключен. Для выгрузки активируйте модуль и сохраните настройки.'];
+        }
         $db = Application::getConnection();
         if (!$db->lock(Settings::ID, 0)) {
             return [true, 'Выгрузка уже выполняется.'];

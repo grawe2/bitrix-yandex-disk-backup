@@ -61,8 +61,8 @@ namespace {
         public static array $rows = [];
         public static function GetList($order, $filter) { return new self; }
         public function Fetch() { return self::$rows[1] ?? false; }
-        public static function AddAgent($name, $module, $period, $interval) {
-            self::$rows[1] = ['ID' => 1, 'NAME' => $name, 'AGENT_INTERVAL' => $interval];
+        public static function AddAgent($name, $module, $period, $interval, $dateCheck, $active, $next) {
+            self::$rows[1] = ['ID' => 1, 'NAME' => $name, 'AGENT_INTERVAL' => $interval, 'ACTIVE' => $active];
             return 1;
         }
         public static function Update($id, $fields) { self::$rows[$id] = $fields + self::$rows[$id]; return $id; }
@@ -152,20 +152,37 @@ namespace {
         }
         $installer->DoInstall();
         check(ModuleManager::$installed && count(EventManager::$events) === 2 && count(CAgent::$rows) === 1, 'installation registers agent and completion observers');
-        Agent::schedule(900);
+        check(!Agent::isActive() && str_contains(Agent::execute([])[1], 'Модуль выключен'), 'fresh install starts with transfers disabled');
+        Agent::schedule(900, active: true);
         check(CAgent::$rows[1]['AGENT_INTERVAL'] === 900 && count(CAgent::$rows) === 1, 'interval updates existing agent');
-        Application::$connection = new class { public function lock($name, $seconds) { return false; } };
+        Application::$connection = new class {
+            public function lock($name, $seconds) { return false; }
+            public function startTransaction() {}
+            public function commitTransaction() {}
+            public function rollbackTransaction() {}
+        };
         check(Agent::execute([])[1] === 'Выгрузка уже выполняется.', 'concurrent transfer excluded');
         $token = 'test-only-token';
         $encrypted = Settings::seal($token);
         check($encrypted !== $token && Settings::token(['secret' => $encrypted]) === $token, 'token encryption roundtrip');
-        $form = ['chestnov_action' => 'save', 'folder' => 'example.ru', 'token' => $token, 'interval' => '30', 'keep' => '4'];
+        $form = ['chestnov_action' => 'save', 'active' => 'Y', 'folder' => 'example.ru', 'token' => $token, 'interval' => '30', 'keep' => '4'];
         check(str_contains(optionsPage($moduleDir, $form), 'Сессия истекла') && Settings::read()['secret'] === '', 'settings reject invalid CSRF token');
         $html = optionsPage($moduleDir, $form + ['valid_session' => true]);
         check(str_contains($html, 'Настройки сохранены') && !str_contains($html, $token)
             && Settings::read()['keep'] === 4 && CAgent::$rows[1]['AGENT_INTERVAL'] === 1800, 'settings page saves encrypted token, retention and interval');
         $html = optionsPage($moduleDir, ['chestnov_action' => 'send', 'valid_session' => true]);
         check(str_contains($html, 'Выгрузка уже выполняется.'), 'manual button uses the shared transfer lock');
+        $toggle = $form;
+        unset($toggle['active']);
+        $toggle['token'] = '';
+        $toggle['valid_session'] = true;
+        optionsPage($moduleDir, $toggle);
+        Agent::schedule(1800, soon: true);
+        check(!Agent::isActive() && Settings::token(Settings::read()) === $token, 'disabling preserves token and pending continuation cannot reactivate agent');
+        $html = optionsPage($moduleDir, ['chestnov_action' => 'send', 'valid_session' => true]);
+        check(str_contains($html, 'Модуль выключен') && str_contains($html, 'formnovalidate disabled'), 'inactive module refuses manual submission');
+        optionsPage($moduleDir, $toggle + ['active' => 'Y']);
+        check(Agent::isActive() && count(CAgent::$rows) === 1, 'reactivation reuses the registered agent');
 
         $base = 'example.ru_20261130_020000_full_abc.tar.gz';
         $handle = fopen("$dir/$base", 'w+b');
