@@ -13,13 +13,46 @@ final class Transfer
     public function step(string $root, string $directory, array $copy, ?int $limit): array
     {
         $this->disk->ensureRoot($root);
-        $path = $this->destination($root, $copy);
+        $hashes = [];
+        $localHash = static function (array $part) use ($directory, &$hashes): string {
+            $name = $part['name'];
+            if (!isset($hashes[$name])) {
+                $hashes[$name] = hash_file('sha256', $directory . '/' . $name)
+                    ?: throw new RuntimeException('Не удалось вычислить SHA-256 локального тома.');
+            }
+            return $hashes[$name];
+        };
+        $catalog = new CloudCopies($this->disk, $root);
+        $sizes = array_column($copy['parts'], 'size');
+        foreach ($catalog->copies() as $folder) {
+            try {
+                $existing = $catalog->manifest($folder);
+            } catch (\UnexpectedValueException) {
+                continue;
+            }
+            if (array_column($existing, 'size') !== $sizes
+                || array_column($existing, 'hash') !== array_map($localHash, $copy['parts'])) {
+                continue;
+            }
+            $this->checkSource($directory, $copy);
+            $path = $root . '/' . $folder;
+            if ($limit !== null && ($this->disk->info($path)['custom_properties']['chestnov_owner'] ?? '') === $this->owner) {
+                $this->rotate($root, $limit, $path);
+            }
+            return [true, "Копия уже есть на Диске. SHA-256 всех томов совпадает. Папка: $path"];
+        }
+        $contentHash = static fn(): string => hash('sha256', implode('', array_map($localHash, $copy['parts'])));
+        $path = $this->destination($root, $copy, $contentHash);
+        if (($this->disk->info($path)['custom_properties']['chestnov_complete'] ?? '') === 'Y') {
+            $this->disk->tag($path, ['chestnov_complete' => 'N']);
+        }
         $uploaded = false;
         $total = count($copy['parts']);
         foreach ($copy['parts'] as $index => $part) {
             $remote = $path . '/' . $part['name'];
             $info = $this->disk->info($remote);
-            if (($info['type'] ?? '') === 'file' && ($info['size'] ?? null) === $part['size']) {
+            if (($info['type'] ?? '') === 'file' && ($info['size'] ?? null) === $part['size']
+                && ($info['sha256'] ?? '') === $localHash($part)) {
                 continue;
             }
             if ($uploaded) {
@@ -38,34 +71,57 @@ final class Transfer
             } finally {
                 fclose($stream);
             }
-            if (($this->disk->info($remote)['size'] ?? null) !== $part['size']) {
-                throw new RuntimeException('Размер загруженного тома не совпал с исходным.');
+            $stored = $this->disk->info($remote);
+            if (($stored['size'] ?? null) !== $part['size'] || ($stored['sha256'] ?? '') !== $localHash($part)) {
+                throw new RuntimeException('Диск не подтвердил размер и SHA-256 загруженного тома.');
             }
             $uploaded = true;
         }
-        $base = $copy['parts'][0]['name'];
-        if ((Backups::scan($directory)[$base]['fingerprint'] ?? null) !== $copy['fingerprint']) {
-            throw new RuntimeException('Состав копии изменился во время передачи.');
+        $this->checkSource($directory, $copy);
+        $expected = array_column($copy['parts'], 'name');
+        $actual = [];
+        foreach ($this->disk->children($path) as $item) {
+            $actual[] = $item['name'];
         }
-        $this->disk->tag($path, ['chestnov_complete' => 'Y']);
+        sort($expected, SORT_STRING);
+        sort($actual, SORT_STRING);
+        if ($expected !== $actual) {
+            throw new RuntimeException('В папке на Диске обнаружено расхождение в списке томов.');
+        }
+        $this->disk->tag($path, ['chestnov_complete' => 'Y', 'chestnov_parts' => (string)$total, 'chestnov_content' => $contentHash()]);
         if ($limit !== null) {
             $this->rotate($root, $limit, $path);
         }
         return [true, "Копия проверена. Томов: $total. Папка: $path"];
     }
 
-    private function destination(string $root, array $copy): string
+    private function checkSource(string $directory, array $copy): void
+    {
+        $base = $copy['parts'][0]['name'];
+        if ((Backups::scan($directory)[$base]['fingerprint'] ?? null) !== $copy['fingerprint']) {
+            throw new RuntimeException('Состав копии изменился во время передачи.');
+        }
+    }
+
+    private function destination(string $root, array $copy, \Closure $contentHash): string
     {
         $props = ['chestnov_owner' => $this->owner, 'chestnov_backup' => $copy['fingerprint']];
         $base = $root . '/' . $copy['date'];
-        foreach ([$base, $base . '_' . substr($copy['fingerprint'], 0, 16)] as $path) {
+        for ($attempt = 0; $attempt < 3; ++$attempt) {
+            $path = match ($attempt) {
+                0 => $base,
+                1 => $base . '_' . substr($copy['fingerprint'], 0, 16),
+                2 => $base . '_' . substr($contentHash(), 0, 16),
+            };
             $info = $this->disk->info($path);
             if (!$info) {
                 $this->disk->mkdir($path);
                 $this->disk->tag($path, $props);
                 return $path;
             }
-            if ($info['type'] === 'dir' && !array_diff_assoc($props, $info['custom_properties'] ?? [])) {
+            $saved = $info['custom_properties'] ?? [];
+            if ($info['type'] === 'dir' && !array_diff_assoc($props, $saved)
+                && (($saved['chestnov_complete'] ?? '') !== 'Y' || ($saved['chestnov_content'] ?? '') === $contentHash())) {
                 return $path;
             }
         }

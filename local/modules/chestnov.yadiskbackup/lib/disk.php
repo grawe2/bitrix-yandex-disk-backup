@@ -48,7 +48,7 @@ class Disk
 
     public function info(string $path): array
     {
-        return $this->request('GET', '/resources', ['path' => $path, 'fields' => 'type,size,custom_properties,resource_id'], allowMissing: true);
+        return $this->request('GET', '/resources', ['path' => $path, 'fields' => 'type,size,sha256,custom_properties,resource_id'], allowMissing: true);
     }
 
     public function mkdir(string $path): void
@@ -81,7 +81,7 @@ class Disk
         do {
             $page = $this->request('GET', '/resources', [
                 'path' => $path, 'limit' => 100, 'offset' => $offset, 'sort' => 'name',
-                'fields' => '_embedded.total,_embedded.items.name,_embedded.items.type,_embedded.items.resource_id,_embedded.items.custom_properties',
+                'fields' => '_embedded.total,_embedded.items.name,_embedded.items.type,_embedded.items.resource_id,_embedded.items.custom_properties,_embedded.items.size,_embedded.items.sha256',
             ]);
             $items = $page['_embedded']['items'] ?? throw new RuntimeException('Не удалось прочитать содержимое папки.');
             yield from $items;
@@ -104,6 +104,55 @@ class Disk
             throw new RuntimeException('Передача файла прервана (cURL ' . curl_errno($curl) . ').');
         }
         self::checkCode(curl_getinfo($curl, CURLINFO_RESPONSE_CODE));
+    }
+
+    public function downloadRange(string $path, int $offset, int $length, int $size, $destination): void
+    {
+        $link = $this->request('GET', '/resources/download', ['path' => $path]);
+        $address = $link['href'] ?? '';
+        $end = $offset + $length - 1;
+        for ($hop = 0; $hop < 5; ++$hop) {
+            $url = parse_url($address);
+            if (($url['scheme'] ?? '') !== 'https' || isset($url['user']) || isset($url['pass']) || ($url['port'] ?? 443) !== 443
+                || !preg_match('/(?:^|\.)(?:yandex\.(?:net|ru|com)|yadisk\.net)$/iD', $url['host'] ?? '')) {
+                throw new RuntimeException('Неожиданный адрес скачивания Яндекс Диска.');
+            }
+            $curl = curl_init($address);
+            $range = '';
+            $received = 0;
+            curl_setopt_array($curl, [
+                CURLOPT_RANGE => "$offset-$end", CURLOPT_CONNECTTIMEOUT => 8, CURLOPT_TIMEOUT => 25,
+                CURLOPT_HEADERFUNCTION => static function ($curl, string $line) use (&$range): int {
+                    if (str_starts_with(strtolower($line), 'content-range:')) {
+                        $range = trim(substr($line, 14));
+                    }
+                    return strlen($line);
+                },
+                CURLOPT_WRITEFUNCTION => static function ($curl, string $bytes) use ($destination, $length, &$received): int {
+                    if (curl_getinfo($curl, CURLINFO_RESPONSE_CODE) >= 300) {
+                        return strlen($bytes);
+                    }
+                    $received += strlen($bytes);
+                    return $received <= $length ? (int)fwrite($destination, $bytes) : 0;
+                },
+            ]);
+            $ok = curl_exec($curl);
+            $code = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+            if ($ok === false) {
+                throw new RuntimeException('Скачивание прервано. Попробуйте продолжить.');
+            }
+            if (in_array($code, [301, 302, 303, 307, 308], true)) {
+                $address = (string)curl_getinfo($curl, CURLINFO_REDIRECT_URL);
+                continue;
+            }
+            self::checkCode($code);
+            if ($received !== $length || !(($code === 206 && $range === "bytes $offset-$end/$size")
+                || ($code === 200 && $offset === 0 && $length === $size))) {
+                throw new RuntimeException('Диск не подтвердил запрошенный диапазон файла.');
+            }
+            return;
+        }
+        throw new RuntimeException('Слишком много перенаправлений при скачивании.');
     }
 
     public function remove(string $path): void

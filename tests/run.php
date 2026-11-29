@@ -73,7 +73,7 @@ namespace Bitrix\Main\Localization {
     }
 }
 namespace {
-    use Chestnov\YaDiskBackup\{Agent, Backups, Disk, Settings, Transfer};
+    use Chestnov\YaDiskBackup\{Agent, Backups, CloudCopies, Disk, Download, Settings, Transfer};
     use Bitrix\Main\{Application, EventManager, ModuleManager};
 
     class CModule {
@@ -116,12 +116,13 @@ namespace {
     }
 
     $moduleDir = dirname(__DIR__) . '/local/modules/chestnov.yadiskbackup';
-    foreach (['disk', 'backups', 'settings', 'transfer', 'journal', 'agent'] as $name) { require "$moduleDir/lib/$name.php"; }
+    foreach (['disk', 'backups', 'cloudcopies', 'download', 'settings', 'transfer', 'journal', 'agent'] as $name) { require "$moduleDir/lib/$name.php"; }
 
     class MemoryDisk extends Disk {
         public array $nodes = [];
         public array $sent = [];
         public bool $interrupt = false;
+        public array $contents = [];
         public function __construct() {}
         public function mkdir(string $path): void {
             $this->nodes[$path] = ['type' => 'dir', 'resource_id' => uniqid(), 'name' => basename($path)];
@@ -132,11 +133,15 @@ namespace {
         }
         public function upload(string $path, $stream, int $size): void {
             if ($this->interrupt) { throw new RuntimeException('simulated interruption'); }
-            $bytes = 0;
-            while (!feof($stream)) { $bytes += strlen(fread($stream, 1048576)); }
+            $hash = hash_init('sha256');
+            $bytes = hash_update_stream($hash, $stream);
             if ($bytes !== $size) { throw new RuntimeException('stream size mismatch'); }
-            $this->nodes[$path] = ['type' => 'file', 'name' => basename($path), 'size' => $bytes];
+            $this->nodes[$path] = ['type' => 'file', 'name' => basename($path), 'size' => $bytes, 'sha256' => hash_final($hash)];
             $this->sent[] = $path;
+        }
+        public function downloadRange(string $path, int $offset, int $length, int $size, $destination): void {
+            fwrite($destination, substr($this->contents[$path], $offset, $length));
+            if ($this->interrupt) { throw new RuntimeException('interrupted'); }
         }
         public function children(string $path): iterable {
             foreach ($this->nodes as $key => $node) {
@@ -243,11 +248,12 @@ namespace {
         $root = '/example.ru';
         $disk->probe($root);
         check(count($disk->nodes) === 1, 'connection probe writes, verifies and removes test file');
-        $transfer = new Transfer($disk, 'owner');
+        $owner = str_repeat('a', 32);
+        $transfer = new Transfer($disk, $owner);
         for ($i = 1; $i <= 4; ++$i) {
             $old = "$root/2026-11-0" . $i . '_02-00-00';
             $disk->mkdir($old);
-            $disk->tag($old, ['chestnov_owner' => $i === 1 ? 'someone-else' : 'owner', 'chestnov_complete' => 'Y']);
+            $disk->tag($old, ['chestnov_owner' => $i === 1 ? 'someone-else' : $owner, 'chestnov_complete' => 'Y']);
         }
         [$done] = $transfer->step($root, $dir, $copy, 3);
         check(!$done && count($disk->sent) === 2, '500 MiB streamed in one step');
@@ -260,6 +266,63 @@ namespace {
         check($done && count($disk->sent) === 3 && (bool)$disk->info("$root/2026-11-02_02-00-00"), 'retry skips confirmed volume and unlimited retention preserves copies');
         $transfer->step($root, $dir, $copy, 3);
         check(count($disk->sent) === 3 && !$disk->info("$root/2026-11-02_02-00-00") && (bool)$disk->info("$root/2026-11-01_02-00-00"), 'no duplicate upload; only oldest owned copy rotated');
+        $small = 'site_20261130_040000_full_test.tar';
+        file_put_contents("$dir/$small", str_repeat('A', 4 * 1048576 + 7));
+        file_put_contents("$dir/$small.1", 'second');
+        $source = Backups::scan($dir)[$small];
+        $transfer->step($root, $dir, $source, null);
+        $transfer->step($root, $dir, $source, null);
+        $folder = $source['date'];
+        $path = "$root/$folder";
+        $sent = count($disk->sent);
+        $renamed = 'site_20261130_050000_full_renamed.tar';
+        rename("$dir/$small", "$dir/$renamed");
+        rename("$dir/$small.1", "$dir/$renamed.1");
+        $other = Backups::scan($dir)[$renamed];
+        [$done, $message] = $transfer->step($root, $dir, $other, null);
+        check($done && str_contains($message, 'уже есть') && count($disk->sent) === $sent && !$disk->info("$root/" . $other['date']),
+            'identical multipart content with new names and dates creates no cloud folder');
+        $disk->nodes["$path/$small.1"]['sha256'] = hash('sha256', 'broken');
+        rename("$dir/$renamed", "$dir/$small");
+        rename("$dir/$renamed.1", "$dir/$small.1");
+        $transfer->step($root, $dir, $source, null);
+        check(end($disk->sent) === "$path/$small.1" && count($disk->sent) === $sent + 1, 'same-size changed volume is repaired');
+        foreach ([$small, "$small.1"] as $name) { $disk->contents["$path/$name"] = file_get_contents("$dir/$name"); }
+        $cloud = new CloudCopies($disk, $root);
+        check($cloud->copies()[0] === $folder && count($cloud->copies()) === 2, 'cloud catalog lists only complete backup folders');
+        $down = new Download($disk, $root, $dir);
+        $job = $down->start($folder);
+        $id = $job['id'];
+        $disk->interrupt = true;
+        try { $down->step($id); throw new LogicException('expected interruption'); } catch (RuntimeException $e) {}
+        check($down->start($folder)['bytes'] === 0, 'failed range does not advance confirmed bytes');
+        $disk->interrupt = false;
+        $partial = $down->step($id);
+        check($partial['bytes'] === 4 * 1048576 && $partial['bytes'] < $partial['total']
+            && $down->start($folder)['bytes'] === $partial['bytes'], 'range progress resumes after reopening the tab');
+        $disk->contents["$path/$small.1"] = 'broken';
+        try {
+            for ($i = 0; $i < 10; ++$i) { $down->step($id); }
+            throw new LogicException('missing checksum error');
+        } catch (RuntimeException $e) { check(str_contains($e->getMessage(), 'сумма'), 'corrupt download rejected before publishing'); }
+        $disk->contents["$path/$small.1"] = 'second';
+        do { $finished = $down->step($id); } while (!$finished['done']);
+        check($finished['bytes'] === $finished['total'] && file_get_contents("$dir/" . $finished['base'] . '.1') === 'second'
+            && hash_file('sha256', "$dir/" . $finished['base']) === hash_file('sha256', "$dir/$small"), 'all verified local volumes published together');
+        check($down->start($folder) === $finished && $down->step($id) === $finished, 'repeat download and lost completion response reuse the verified archive');
+        unlink("$dir/" . $finished['base']);
+        $cancel = $down->start($folder);
+        $down->step($cancel['id']);
+        $down->cancel($cancel['id']);
+        check(Download::pending() === null && !glob("$dir/.chestnov-*.part"), 'cancellation clears staged files');
+        file_put_contents("$dir/$small.1", 'change');
+        touch("$dir/$small.1", $source['parts'][1]['mtime']);
+        $changed = Backups::scan($dir)[$small];
+        $transfer->step($root, $dir, $changed, null);
+        $transfer->step($root, $dir, $changed, null);
+        check($source['fingerprint'] === $changed['fingerprint']
+            && $disk->nodes["$path/$small.1"]['sha256'] === hash('sha256', 'second')
+            && count($cloud->copies()) === 3, 'changed content with identical names, sizes and timestamps preserves both backups');
         $installer->DoUninstall();
         check(!ModuleManager::$installed && !EventManager::$events && !CAgent::$rows, 'uninstallation cleans registration');
         echo 'Peak memory: ' . memory_get_peak_usage(true) . " bytes\n";

@@ -7,6 +7,9 @@ use Bitrix\Main\Context;
 use Bitrix\Main\Loader;
 use Chestnov\YaDiskBackup\Agent;
 use Chestnov\YaDiskBackup\Disk;
+use Chestnov\YaDiskBackup\Download;
+use Chestnov\YaDiskBackup\CloudCopies;
+use Chestnov\YaDiskBackup\Backups;
 use Chestnov\YaDiskBackup\Journal;
 use Chestnov\YaDiskBackup\Settings;
 
@@ -21,6 +24,45 @@ if ($config['folder'] === '') {
 }
 $display = $config;
 $active = Agent::isActive();
+if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
+    $GLOBALS['APPLICATION']->RestartBuffer();
+    header('Content-Type: application/json; charset=UTF-8');
+    header('Cache-Control: no-store');
+    try {
+        if (!check_bitrix_sessid()) {
+            throw new RuntimeException('Сессия истекла. Обновите страницу.');
+        }
+        $cmd = $request->getPost('chestnov_cloud');
+        $root = '/' . Settings::folder($config['folder']);
+        $disk = new Disk($cmd === 'cancel' ? '' : Settings::token($config));
+        if ($cmd === 'list') {
+            $result = ['copies' => (new CloudCopies($disk, $root))->copies(), 'pending' => Download::pending()];
+        } else {
+            $service = new Download($disk, $root, Backups::directory());
+            $db = Application::getConnection();
+            $lock = Settings::ID . '.download';
+            if (!$db->lock($lock, 0)) {
+                throw new RuntimeException('Идёт другой шаг скачивания. Повторите через несколько секунд.');
+            }
+            try {
+                $id = (string)$request->getPost('job');
+                $result = match ($cmd) {
+                    'start' => $service->start((string)$request->getPost('folder')),
+                    'step' => $service->step($id),
+                    'cancel' => $service->cancel($id),
+                    default => throw new RuntimeException('Неизвестная операция.'),
+                };
+            } finally {
+                $db->unlock($lock);
+            }
+        }
+        echo json_encode(['result' => $result], JSON_THROW_ON_ERROR);
+    } catch (Throwable $e) {
+        $message = $e instanceof RuntimeException || $e instanceof InvalidArgumentException ? $e->getMessage() : 'Не удалось выполнить запрос. Проверьте журнал сервера.';
+        echo json_encode(['error' => $message], JSON_INVALID_UTF8_SUBSTITUTE);
+    }
+    exit;
+}
 $displayActive = $active;
 $notice = '';
 $noticeIsError = false;
@@ -90,6 +132,7 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
 $tabs = new CAdminTabControl('chestnovBackupTabs', [
     ['DIV' => 'chestnov_backup_options', 'TAB' => 'Настройки', 'TITLE' => 'Резервные копии на Яндекс Диске'],
     ['DIV' => 'chestnov_backup_journal', 'TAB' => 'Журнал', 'TITLE' => 'Журнал операций'],
+    ['DIV' => 'chestnov_backup_cloud', 'TAB' => 'Копии на Диске', 'TITLE' => 'Скачивание и восстановление резервных копий'],
 ]);
 ?>
 <form method="post" id="chestnov-backup-settings">
@@ -170,6 +213,8 @@ $tabs = new CAdminTabControl('chestnovBackupTabs', [
             <p>Записей пока нет.</p>
         <?php endif ?>
     </div></td></tr>
+    <?php $tabs->BeginNextTab(); ?>
+    <tr><td colspan="2"><?php require __DIR__ . '/cloudtab.php'; ?></td></tr>
     <?php $tabs->Buttons(); ?>
     <button type="submit" name="chestnov_action" value="save" class="adm-btn adm-btn-save">Сохранить</button>
     <?php $tabs->End(); ?>
