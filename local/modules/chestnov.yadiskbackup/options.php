@@ -116,15 +116,21 @@ $notice = '';
 $noticeIsError = false;
 $action = null;
 $escape = static fn(mixed $s): string => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
-if ($request->isPost() && $request->getPost('chestnov_journal') === 'page') {
+$journalAction = $request->getPost('chestnov_journal');
+if ($request->isPost() && in_array($journalAction, ['page', 'clear'], true)) {
     $GLOBALS['APPLICATION']->RestartBuffer();
     if (!check_bitrix_sessid()) {
         $payload = ['error' => 'Сессия истекла. Обновите страницу.'];
     } else {
         ob_start();
         try {
+            if ($journalAction === 'clear') {
+                Journal::clear();
+            }
             require __DIR__ . '/journaltab.php';
             $payload = ['html' => ob_get_contents()];
+        } catch (Throwable $e) {
+            $payload = ['error' => 'Не удалось обновить журнал. Обновите страницу и проверьте список записей.'];
         } finally {
             ob_end_clean();
         }
@@ -344,28 +350,41 @@ $health = UploadJob::health($config);
     const journal = document.getElementById('chestnov-journal-entries');
     const journalStatus = document.getElementById('chestnov-journal-status');
     let journalRevision = 0;
-    async function loadJournal(page) {
+    async function loadJournal(page, action = 'page') {
         const revision = ++journalRevision;
         const size = backupForm.elements.journal_size;
-        const body = new URLSearchParams({chestnov_journal: 'page', journal_page: page, journal_size: size.value, sessid: BX.bitrix_sessid()});
-        journalStatus.textContent = 'Загружаем записи…';
+        const clearing = action === 'clear';
+        const body = new URLSearchParams({chestnov_journal: action, journal_page: page, journal_size: size.value, sessid: BX.bitrix_sessid()});
+        if (clearing) journal.inert = true;
+        journalStatus.textContent = clearing ? 'Очищаем журнал…' : 'Загружаем записи…';
         try {
             const response = await fetch(location.href, {method: 'POST', body, cache: 'no-store'});
             const result = await response.json();
             if (revision !== journalRevision) return;
-            if (!response.ok || typeof result.html !== 'string') throw new Error(result.error || 'Не удалось загрузить записи.');
+            if (!response.ok || typeof result.html !== 'string') throw new Error(result.error || 'Не удалось обновить журнал.');
             journal.innerHTML = result.html;
-            journalStatus.textContent = '';
+            journalStatus.textContent = clearing ? 'Журнал очищен.' : '';
         } catch (error) {
             if (revision !== journalRevision) return;
             size.value = size.querySelector('option[selected]').value;
             journalStatus.textContent = error instanceof SyntaxError ? 'Обновите страницу и проверьте авторизацию.' : error.message;
+        } finally {
+            if (clearing) {
+                journal.inert = false;
+                ++journalRevision;
+            }
         }
     }
     journal.addEventListener('change', event => {
         if (event.target.name === 'journal_size') loadJournal(1);
     });
     journal.addEventListener('click', event => {
+        if (event.target.closest('[data-journal-clear]')) {
+            if (window.confirm('Удалить все записи журнала этого модуля со всех страниц? Восстановить записи будет невозможно.')) {
+                loadJournal(1, 'clear');
+            }
+            return;
+        }
         const button = event.target.closest('[data-journal-page]');
         if (button) loadJournal(button.dataset.journalPage);
     });

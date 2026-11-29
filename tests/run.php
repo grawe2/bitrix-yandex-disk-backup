@@ -59,6 +59,7 @@ namespace Bitrix\Main\Diag {
 }
 namespace Bitrix\Main\EventLog\Internal {
     class EventLogTable {
+        public static function getTableName(): string { return 'b_event_log'; }
         public function __construct(private array $rows) {}
         private static function matching(array $filter): array {
             return array_filter(\Bitrix\Main\Diag\EventLogger::$rows, static fn($r) =>
@@ -227,6 +228,13 @@ namespace {
                 $this->optionName = $match[1];
                 return $this;
             }
+            public function queryExecute(string $sql): void {
+                if (!preg_match("/^DELETE FROM b_event_log WHERE MODULE_ID = '([^']+)' AND AUDIT_TYPE_ID = '([^']+)'$/D", $sql, $scope)) {
+                    throw new LogicException('unexpected journal deletion');
+                }
+                \Bitrix\Main\Diag\EventLogger::$rows = array_values(array_filter(\Bitrix\Main\Diag\EventLogger::$rows,
+                    static fn($row) => $row['MODULE_ID'] !== $scope[1] || $row['AUDIT_TYPE_ID'] !== $scope[2]));
+            }
             public function fetch() {
                 $value = \Bitrix\Main\Config\Option::get(Settings::ID, $this->optionName, '');
                 return $value === '' ? false : ['VALUE' => $value];
@@ -311,6 +319,18 @@ namespace {
         check(str_contains($html, 'Страница 2 из 2') && str_contains($html, '<option value="500" selected>500</option>')
             && substr_count($html, 'class="adm-list-table-row"') === 3 && str_contains($html, '>event-1<')
             && !str_contains($html, '>event-4<'), 'last journal page contains the three oldest events');
+        $clear = ['chestnov_journal' => 'clear', 'journal_size' => '500'];
+        check(isset(uploadRequest($moduleDir, $clear)['error']) && $journal::page()['total'] === 503,
+            'clear without a valid session preserves every journal entry');
+        $admin = $GLOBALS['USER'];
+        $GLOBALS['USER'] = new class { public function IsAdmin() { return false; } };
+        optionsPage($moduleDir, $clear + ['valid_session' => true]);
+        $GLOBALS['USER'] = $admin;
+        check($journal::page()['total'] === 503, 'non-admin cannot clear the journal');
+        $html = uploadRequest($moduleDir, $clear + ['valid_session' => true])['html'];
+        check($journal::page()['total'] === 0 && count(\Bitrix\Main\Diag\EventLogger::$rows) === 2
+            && str_contains($html, 'data-journal-clear disabled') && str_contains($html, '<option value="500" selected>')
+            && !Settings::read()['logging'], 'clear removes only module operations across all pages, preserving the settings');
         \Bitrix\Main\Diag\EventLogger::$rows = $savedEvents;
 
         $base = 'example.ru_20261130_020000_full_abc.tar.gz';

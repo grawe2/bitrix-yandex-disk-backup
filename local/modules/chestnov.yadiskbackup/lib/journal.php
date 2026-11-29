@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Chestnov\YaDiskBackup;
 
+use Bitrix\Main\Application;
 use Bitrix\Main\Diag\EventLogger;
 use Bitrix\Main\EventLog\Internal\EventLogTable;
 
@@ -31,6 +32,14 @@ final class Journal
     public static function recent(): array
     {
         return self::page(1, 100)['entries'];
+    }
+
+    public static function clear(): void
+    {
+        Application::getConnection()->queryExecute(
+            'DELETE FROM ' . EventLogTable::getTableName()
+            . " WHERE MODULE_ID = '" . Settings::ID . "' AND AUDIT_TYPE_ID = '" . self::EVENT . "'"
+        );
     }
 
     public static function page(mixed $number = 1, mixed $size = 10): array
