@@ -151,7 +151,7 @@ namespace {
             $this->nodes[$path]['custom_properties'] = $properties + ($this->nodes[$path]['custom_properties'] ?? []);
         }
         public function upload(string $path, $stream, int $size, ?Closure $progress = null): void {
-            if ($this->interrupt) { throw new RuntimeException('simulated interruption'); }
+            if ($this->interrupt) { throw new RuntimeException('simulated interruption', -28); }
             $hash = hash_init('sha256');
             $bytes = hash_update_stream($hash, $stream, intdiv($size, 2));
             if ($progress) { $progress($bytes); }
@@ -208,15 +208,20 @@ namespace {
         check(CAgent::$rows[1]['AGENT_INTERVAL'] === 900 && count(CAgent::$rows) === 1, 'interval updates existing agent');
         Application::$connection = new class {
             public bool $available = false;
+            private string $optionName;
             public function lock($name, $seconds) {
+                if ($name === Settings::ID . '.control') { return true; }
                 if (!$this->available) { return false; }
                 $this->available = false;
                 return true;
             }
-            public function unlock($name) { $this->available = true; }
-            public function query($sql) { return $this; }
+            public function unlock($name) { if ($name === Settings::ID) { $this->available = true; } }
+            public function query($sql) {
+                $this->optionName = str_contains($sql, "'upload_cancel'") ? 'upload_cancel' : 'upload_job';
+                return $this;
+            }
             public function fetch() {
-                $value = \Bitrix\Main\Config\Option::get(Settings::ID, 'upload_job', '');
+                $value = \Bitrix\Main\Config\Option::get(Settings::ID, $this->optionName, '');
                 return $value === '' ? false : ['VALUE' => $value];
             }
             public function startTransaction() {}
@@ -386,12 +391,48 @@ namespace {
         file_put_contents("$dir/site_20261130_080000_new.tar", 'new archive');
         Backups::recordSuccess(['arc_name' => "$dir/site_20261130_080000_new.tar"]);
         $background->observeUpload = null;
+        $background->interrupt = true;
+        Agent::run($background);
+        $retry = UploadJob::read();
+        check($retry['state'] === 'retry' && $retry['archive'] === $small && $GLOBALS['pPERIOD'] === 30, 'network failure schedules the same archive for retry');
+        $background->interrupt = false;
+        Agent::run($background);
+        check(count($background->sent) === 1 && UploadJob::read() === $retry, 'early hit respects retry delay');
+        $retry['nextTry'] = time() - 1;
+        UploadJob::save($retry);
         Agent::run($background);
         $finishedUpload = UploadJob::view(UploadJob::read(), true);
         check(!$finishedUpload['busy'] && $finishedUpload['percent'] === 100 && $finishedUpload['archive'] === $small
             && count($background->sent) === 2, 'agent completes the pinned backup after closing the page despite a newer archive');
         Agent::run($background);
         check(UploadJob::read()['source'] === 'Агент' && count($background->sent) === 3, 'scheduled upload acquires the slot after completion');
+        $start = ['chestnov_upload' => 'start', 'valid_session' => true];
+        $queued = uploadRequest($moduleDir, $start)['upload'];
+        $cancel = ['chestnov_upload' => 'cancel', 'upload_id' => $queued['id'], 'valid_session' => true];
+        $html = optionsPage($moduleDir, []);
+        check(str_contains($html, 'value="cancel_upload" formnovalidate') && !str_contains($html, 'value="send" formnovalidate'), 'only cancel is rendered while queued');
+        $cancelled = uploadRequest($moduleDir, $cancel)['upload'];
+        check(!$cancelled['busy'] && $cancelled['state'] === 'cancelled' && str_contains(optionsPage($moduleDir, []), 'value="send" formnovalidate'),
+            'cancel before pickup restores the start button');
+        Agent::run($background);
+        check(UploadJob::read()['state'] === 'cancelled', 'scheduler respects deliberate cancellation');
+        $queuedAgain = uploadRequest($moduleDir, $start)['upload'];
+        check(uploadRequest($moduleDir, $cancel)['upload']['state'] === 'queued', 'stale cancel cannot stop a new job');
+        file_put_contents("$dir/site_20261130_090000_final.tar", 'cancel during an actual transfer');
+        Backups::recordSuccess(['arc_name' => "$dir/site_20261130_090000_final.tar"]);
+        $background->observeUpload = static function () use ($moduleDir, $queuedAgain): void {
+            $response = uploadRequest($moduleDir, ['chestnov_upload' => 'cancel', 'upload_id' => $queuedAgain['id'], 'valid_session' => true]);
+            check($response['upload']['busy'] && !$response['upload']['canCancel'], 'cancel during PUT returns immediately and reports stopping');
+        };
+        Agent::run($background);
+        check(UploadJob::read()['state'] === 'cancelled', 'worker acknowledges cancellation during upload');
+        $background->observeUpload = null;
+        Agent::run($background);
+        check(UploadJob::read()['state'] === 'cancelled', 'cancelled archive stays stopped on scheduled run');
+        file_put_contents("$dir/site_20261130_100000_final.tar", 'next archive');
+        Backups::recordSuccess(['arc_name' => "$dir/site_20261130_100000_final.tar"]);
+        Agent::run($background);
+        check(UploadJob::read()['archive'] === 'site_20261130_100000_final.tar' && UploadJob::read()['state'] === 'done', 'new automatic backup still runs after cancellation');
         $installer->DoUninstall();
         check(!ModuleManager::$installed && !EventManager::$events && !CAgent::$rows, 'uninstallation cleans registration');
         echo 'Peak memory: ' . memory_get_peak_usage(true) . " bytes\n";

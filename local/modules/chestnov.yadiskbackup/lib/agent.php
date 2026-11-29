@@ -56,21 +56,59 @@ final class Agent
         }
         try {
             $job = UploadJob::read();
+            if (UploadJob::pending($job) && UploadJob::cancelRequested($job)) {
+                UploadJob::cancel($job);
+                self::status($job['source'], $job['message']);
+                return self::CALLBACK;
+            }
+            if (($job['state'] ?? '') === 'retry' && $job['nextTry'] > time()) {
+                $GLOBALS['pPERIOD'] = max(1, $job['nextTry'] - time());
+                return self::CALLBACK;
+            }
+            if (($job['state'] ?? '') === 'cancelled') {
+                try {
+                    $latest = Backups::latest();
+                } catch (RuntimeException) {
+                    return self::CALLBACK;
+                }
+                if (($job['fingerprint'] ?? '') === $latest['fingerprint']
+                    || (empty($job['fingerprint']) && max(array_column($latest['parts'], 'mtime')) <= $job['cancelledAt'])) {
+                    return self::CALLBACK;
+                }
+            }
             if (!UploadJob::pending($job)) {
                 $job = UploadJob::create('Агент', $settings);
                 UploadJob::save($job);
             }
             try {
                 $done = UploadJob::step($job, $settings, $disk ?? new Disk(Settings::token($settings)));
-                if (!$done) {
+                if (!$done && UploadJob::cancelRequested($job)) {
+                    UploadJob::cancel($job);
+                } elseif (!$done) {
                     $GLOBALS['pPERIOD'] = 15;
                 }
             } catch (Throwable $e) {
-                $job['state'] = 'error';
-                $job['message'] = 'Ошибка. ' . ($e instanceof RuntimeException ? $e->getMessage() : 'Проверьте настройки модуля и журнал сервера.');
-                UploadJob::save($job);
+                if (UploadJob::cancelRequested($job)) {
+                    UploadJob::cancel($job);
+                } else {
+                    $code = $e->getCode();
+                    $message = $e instanceof RuntimeException ? $e->getMessage() : 'Проверьте настройки модуля и журнал сервера.';
+                    if ($e instanceof RuntimeException && ($code < 0 || in_array($code, [408, 425, 429, 500, 502, 503, 504], true))) {
+                        $attempt = min(6, ($job['retries'] ?? 0) + 1);
+                        $delay = min(900, 30 * (2 ** ($attempt - 1)));
+                        $job['state'] = 'retry';
+                        $job['retries'] = $attempt;
+                        $job['nextTry'] = time() + $delay;
+                        $GLOBALS['pPERIOD'] = $delay;
+                        $job['message'] = "$message Агент продолжит выгрузку не раньше " . date('H:i:s', $job['nextTry']) . '.';
+                    } else {
+                        $job['state'] = 'error';
+                        $job['message'] = 'Ошибка. ' . $message;
+                    }
+                    UploadJob::save($job);
+                }
             }
-            self::status($job['source'], $job['message'], $job['state'] === 'error');
+            self::status($job['source'], $job['message'], in_array($job['state'], ['retry', 'error'], true));
         } finally {
             $db->unlock(Settings::ID);
         }
@@ -93,13 +131,17 @@ final class Agent
             return 'Выгрузка уже выполняется.';
         }
         try {
-            if (UploadJob::pending(UploadJob::read())) {
+            $previous = UploadJob::read();
+            if (UploadJob::pending($previous)) {
                 return 'Выгрузка уже выполняется.';
             }
             if ($settings['secret'] === '') {
                 return 'Ошибка. Введите и сохраните токен Яндекс Диска.';
             }
             $job = UploadJob::create($source, $settings);
+            if (isset($previous['session'], $previous['fingerprint']) && $previous['destination'] === $job['destination']) {
+                $job['previous'] = ['session' => $previous['session'], 'fingerprint' => $previous['fingerprint']];
+            }
             $db->startTransaction();
             try {
                 self::schedule($settings['interval'] * 60, soon: true);
@@ -113,6 +155,39 @@ final class Agent
             return $job['message'];
         } finally {
             $db->unlock(Settings::ID);
+        }
+    }
+
+    public static function cancel(string $id): string
+    {
+        $db = Application::getConnection();
+        $control = Settings::ID . '.control';
+        if (!$db->lock($control, 1)) {
+            throw new RuntimeException('Повторите отмену через секунду.');
+        }
+        try {
+            $job = UploadJob::read();
+            if (!UploadJob::pending($job) || $id !== UploadJob::id($job)) {
+                return 'Состояние задания изменилось.';
+            }
+            Option::set(Settings::ID, 'upload_cancel', $id);
+            // Сетевой PUT удерживает основную блокировку. Обработчик прогресса увидит запрос отмены.
+            if (!$db->lock(Settings::ID, 0)) {
+                return 'Останавливаем выгрузку…';
+            }
+            try {
+                $job = UploadJob::read();
+                if (!UploadJob::pending($job) || $id !== UploadJob::id($job)) {
+                    return 'Состояние задания изменилось.';
+                }
+                UploadJob::cancel($job);
+                self::status($job['source'], $job['message']);
+                return $job['message'];
+            } finally {
+                $db->unlock(Settings::ID);
+            }
+        } finally {
+            $db->unlock($control);
         }
     }
 

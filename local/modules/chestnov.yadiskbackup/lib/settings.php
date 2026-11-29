@@ -71,8 +71,13 @@ final class Settings
         if (preg_match('/[\x00-\x20\x7f]/', $token) || strlen($token) > 2048 || $token === '') {
             throw new InvalidArgumentException('Проверьте формат токена.');
         }
+        return self::encrypt($token);
+    }
+
+    public static function encrypt(string $value): string
+    {
         $iv = random_bytes(12);
-        $data = openssl_encrypt($token, 'aes-256-gcm', self::key(), OPENSSL_RAW_DATA, $iv, $tag);
+        $data = openssl_encrypt($value, 'aes-256-gcm', self::key(), OPENSSL_RAW_DATA, $iv, $tag);
         if ($data === false) {
             throw new RuntimeException('Не удалось защитить токен.');
         }
@@ -81,7 +86,12 @@ final class Settings
 
     public static function token(array $settings): string
     {
-        $raw = base64_decode($settings['secret'], true);
+        return self::decrypt($settings['secret']);
+    }
+
+    public static function decrypt(string $value): string
+    {
+        $raw = base64_decode($value, true);
         if ($raw === false || strlen($raw) <= 28) {
             throw new RuntimeException('Введите токен Яндекс Диска.');
         }

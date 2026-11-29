@@ -8,7 +8,15 @@ use RuntimeException;
 class Disk
 {
     private const API = 'https://cloud-api.yandex.net/v1/disk';
+    private ?array $uploadSession = null;
+    private ?\Closure $rememberSession = null;
     public function __construct(private readonly string $token) {}
+
+    public function trackUpload(?array $session, \Closure $remember): void
+    {
+        $this->uploadSession = $session;
+        $this->rememberSession = $remember;
+    }
 
     private function request(string $method, string $endpoint, array $query = [], ?array $body = null, bool $allowMissing = false): array
     {
@@ -22,7 +30,7 @@ class Disk
         $response = curl_exec($curl);
         $code = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
         if ($response === false) {
-            throw new RuntimeException('Не удалось связаться с API Яндекс Диска (cURL ' . curl_errno($curl) . ').');
+            throw new RuntimeException('Не удалось связаться с API Яндекс Диска (cURL ' . curl_errno($curl) . ').', -curl_errno($curl));
         }
         if ($code === 404 && $allowMissing) {
             return [];
@@ -91,24 +99,102 @@ class Disk
 
     public function upload(string $path, $stream, int $size, ?\Closure $progress = null): void
     {
+        $offset = 0;
+        $address = null;
+        if (($this->uploadSession['path'] ?? '') === $path) {
+            $address = Settings::decrypt($this->uploadSession['link']);
+            self::validateUploadUrl($address);
+            $offset = $this->acceptedBytes($address, $stream, $size);
+            if ($offset === null || $offset === $size) {
+                // Готовый файл уже проверен вызывающей стороной. Нельзя посылать пустой диапазон.
+                $address = null;
+                $offset = 0;
+            }
+        }
+        try {
+            $this->putUpload($address ?? $this->beginUpload($path), $stream, $size, $offset, $progress);
+        } catch (RuntimeException $e) {
+            if ($address === null || !in_array($e->getCode(), [403, 404, 410, 412, 416], true)) {
+                throw $e;
+            }
+            $this->putUpload($this->beginUpload($path), $stream, $size, 0, $progress);
+        }
+    }
+
+    private function beginUpload(string $path): string
+    {
         $link = $this->request('GET', '/resources/upload', ['path' => $path, 'overwrite' => 'true']);
-        $url = parse_url($link['href'] ?? '');
-        if (($url['scheme'] ?? '') !== 'https' || !preg_match('/(?:^|\.)(?:yandex\.(?:net|ru|com)|yadisk\.net)$/iD', $url['host'] ?? '')) {
+        $address = (string)($link['href'] ?? '');
+        self::validateUploadUrl($address);
+        if ($this->rememberSession !== null) {
+            $this->uploadSession = ['path' => $path, 'link' => Settings::encrypt($address)];
+            ($this->rememberSession)($this->uploadSession);
+        }
+        return $address;
+    }
+
+    private static function validateUploadUrl(string $address): void
+    {
+        $url = parse_url($address);
+        if (($url['scheme'] ?? '') !== 'https' || isset($url['user']) || isset($url['pass']) || ($url['port'] ?? 443) !== 443
+            || !preg_match('/(?:^|\.)(?:yandex\.(?:net|ru|com)|yadisk\.net)$/iD', $url['host'] ?? '')) {
             throw new RuntimeException('Яндекс Диск вернул неожиданный адрес загрузки.');
         }
-        $curl = curl_init($link['href']);
-        // Одноразовая ссылка загрузчика не требует OAuth-заголовка.
-        curl_setopt_array($curl, [CURLOPT_UPLOAD => true, CURLOPT_INFILE => $stream, CURLOPT_INFILESIZE => $size, CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_LOW_SPEED_LIMIT => 128, CURLOPT_LOW_SPEED_TIME => 90, CURLOPT_HTTPHEADER => ['Content-Type: application/octet-stream']]);
+    }
+
+    private function acceptedBytes(string $address, $stream, int $size): ?int
+    {
+        $md5 = hash_init('md5');
+        $sha = hash_init('sha256');
+        $read = 0;
+        while (!feof($stream)) {
+            $chunk = fread($stream, 1048576);
+            if ($chunk === false || ($chunk === '' && !feof($stream))) {
+                throw new RuntimeException('Не удалось прочитать том для докачки.');
+            }
+            hash_update($md5, $chunk);
+            hash_update($sha, $chunk);
+            $read += strlen($chunk);
+        }
+        if ($read !== $size) {
+            throw new RuntimeException('Размер локального тома изменился.');
+        }
+        $curl = curl_init($address);
+        curl_setopt_array($curl, [CURLOPT_NOBODY => true, CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 10, CURLOPT_TIMEOUT => 30,
+            CURLOPT_HTTPHEADER => ['Etag: ' . hash_final($md5), 'Sha256: ' . hash_final($sha), 'Size: ' . $size]]);
+        if (curl_exec($curl) === false) {
+            throw new RuntimeException('Не удалось узнать принятый объём (cURL ' . curl_errno($curl) . ').', -curl_errno($curl));
+        }
+        $code = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        if (in_array($code, [400, 403, 404, 405, 410, 412, 416, 501], true)) {
+            return null;
+        }
+        self::checkCode($code);
+        $length = curl_getinfo($curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T);
+        return $code === 200 && is_int($length) && $length >= 0 && $length <= $size ? $length : null;
+    }
+
+    private function putUpload(string $address, $stream, int $size, int $offset, ?\Closure $progress): void
+    {
+        if (fseek($stream, $offset) !== 0) {
+            throw new RuntimeException('Не удалось перейти к нужному байту архива.');
+        }
+        $headers = ['Content-Type: application/octet-stream'];
+        if ($offset > 0) {
+            $headers[] = 'Content-Range: bytes ' . $offset . '-' . ($size - 1) . '/' . $size;
+        }
+        $curl = curl_init($address);
+        curl_setopt_array($curl, [CURLOPT_UPLOAD => true, CURLOPT_INFILE => $stream, CURLOPT_INFILESIZE => $size - $offset, CURLOPT_RETURNTRANSFER => true,
+            CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_LOW_SPEED_LIMIT => 128, CURLOPT_LOW_SPEED_TIME => 90, CURLOPT_HTTPHEADER => $headers]);
         if ($progress !== null) {
             curl_setopt($curl, CURLOPT_NOPROGRESS, false);
-            curl_setopt($curl, CURLOPT_XFERINFOFUNCTION, static function ($handle, $downloadTotal, $downloaded, $uploadTotal, $uploaded) use ($progress, $size): int {
-                $progress(min($size, (int)$uploaded));
+            curl_setopt($curl, CURLOPT_XFERINFOFUNCTION, static function ($handle, $downloadTotal, $downloaded, $uploadTotal, $uploaded) use ($progress, $size, $offset): int {
+                $progress(min($size, $offset + (int)$uploaded));
                 return 0;
             });
         }
         if (curl_exec($curl) === false) {
-            throw new RuntimeException('Передача файла прервана (cURL ' . curl_errno($curl) . ').');
+            throw new RuntimeException('Передача файла прервана (cURL ' . curl_errno($curl) . ').', -curl_errno($curl));
         }
         self::checkCode(curl_getinfo($curl, CURLINFO_RESPONSE_CODE));
     }

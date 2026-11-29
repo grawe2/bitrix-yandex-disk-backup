@@ -7,16 +7,17 @@ use RuntimeException;
 
 final class Transfer
 {
-    public function __construct(private readonly Disk $disk, private readonly string $owner) {}
+    public function __construct(private readonly Disk $disk, private readonly string $owner, private readonly ?\Closure $checkpoint = null) {}
 
     // Каждый вызов передаёт максимум один том. Подтверждённый прогресс хранится на Диске.
     public function step(string $root, string $directory, array $copy, ?int $limit, ?\Closure $progress = null): array
     {
         $this->disk->ensureRoot($root);
         $hashes = [];
-        $localHash = static function (array $part) use ($directory, &$hashes): string {
+        $localHash = function (array $part) use ($directory, &$hashes): string {
             $name = $part['name'];
             if (!isset($hashes[$name])) {
+                $this->checkpoint?->__invoke();
                 $hashes[$name] = hash_file('sha256', $directory . '/' . $name)
                     ?: throw new RuntimeException('Не удалось вычислить SHA-256 локального тома.');
             }
@@ -25,6 +26,7 @@ final class Transfer
         $catalog = new CloudCopies($this->disk, $root);
         $sizes = array_column($copy['parts'], 'size');
         foreach ($catalog->copies() as $folder) {
+            $this->checkpoint?->__invoke();
             try {
                 $existing = $catalog->manifest($folder);
             } catch (\UnexpectedValueException) {
@@ -35,6 +37,7 @@ final class Transfer
                 continue;
             }
             $this->checkSource($directory, $copy);
+            $this->checkpoint?->__invoke();
             $path = $root . '/' . $folder;
             if ($limit !== null && ($this->disk->info($path)['custom_properties']['chestnov_owner'] ?? '') === $this->owner) {
                 $this->rotate($root, $limit, $path);
@@ -50,6 +53,7 @@ final class Transfer
         $total = count($copy['parts']);
         $confirmed = 0;
         foreach ($copy['parts'] as $index => $part) {
+            $this->checkpoint?->__invoke();
             $remote = $path . '/' . $part['name'];
             $info = $this->disk->info($remote);
             if (($info['type'] ?? '') === 'file' && ($info['size'] ?? null) === $part['size']
@@ -74,6 +78,7 @@ final class Transfer
             } finally {
                 fclose($stream);
             }
+            $this->checkpoint?->__invoke();
             $stored = $this->disk->info($remote);
             if (($stored['size'] ?? null) !== $part['size'] || ($stored['sha256'] ?? '') !== $localHash($part)) {
                 throw new RuntimeException('Диск не подтвердил размер и SHA-256 загруженного тома.');
@@ -95,7 +100,9 @@ final class Transfer
         if ($expected !== $actual) {
             throw new RuntimeException('В папке на Диске обнаружено расхождение в списке томов.');
         }
-        $this->disk->tag($path, ['chestnov_complete' => 'Y', 'chestnov_parts' => (string)$total, 'chestnov_content' => $contentHash()]);
+        $hash = $contentHash();
+        $this->checkpoint?->__invoke();
+        $this->disk->tag($path, ['chestnov_complete' => 'Y', 'chestnov_parts' => (string)$total, 'chestnov_content' => $hash]);
         if ($limit !== null) {
             $this->rotate($root, $limit, $path);
         }
@@ -158,6 +165,7 @@ final class Transfer
             if (($info['resource_id'] ?? null) !== $id || ($info['custom_properties']['chestnov_owner'] ?? '') !== $this->owner) {
                 throw new RuntimeException('Папка изменилась до очистки. Повторите проверку.');
             }
+            $this->checkpoint?->__invoke();
             $this->disk->remove($path);
         }
     }

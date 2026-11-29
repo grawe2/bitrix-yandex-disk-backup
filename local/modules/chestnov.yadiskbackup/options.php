@@ -36,6 +36,8 @@ if ($request->isPost() && $request->getPost('chestnov_upload') !== null) {
         $notice = '';
         if ($command === 'start') {
             $notice = Agent::enqueue($config);
+        } elseif ($command === 'cancel') {
+            $notice = Agent::cancel((string)$request->getPost('upload_id'));
         } elseif ($command !== 'status') {
             throw new RuntimeException('Неизвестная операция.');
         }
@@ -100,6 +102,8 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
         if ($action === 'send') {
             $notice = Agent::enqueue($config);
             $noticeIsError = str_starts_with($notice, 'Ошибка.');
+        } elseif ($action === 'cancel_upload') {
+            $notice = Agent::cancel((string)$request->getPost('upload_id'));
         } elseif (in_array($action, ['save', 'probe'], true)) {
             $displayActive = $request->getPost('active') === 'Y';
             $display['logging'] = $request->getPost('logging') === 'Y';
@@ -211,7 +215,8 @@ $upload = UploadJob::view(UploadJob::read(), $active);
     </tr>
     <tr>
         <td></td>
-        <td><button class="adm-btn" type="submit" name="chestnov_action" value="send" formnovalidate <?= $active && !$upload['busy'] ? '' : 'disabled' ?>>Выгрузить последнюю копию</button>
+        <td><input type="hidden" name="upload_id" value="<?= $escape($upload['id']) ?>">
+            <button id="chestnov-upload-action" class="adm-btn" type="submit" name="chestnov_action" value="<?= $upload['busy'] ? 'cancel_upload' : 'send' ?>" formnovalidate <?= ($upload['busy'] ? $upload['canCancel'] : $active) ? '' : 'disabled' ?>><?= $upload['busy'] ? ($upload['canCancel'] ? 'Отменить' : 'Останавливаем…') : 'Выгрузить последнюю копию' ?></button>
             <div id="chestnov-upload-notice" role="status"></div>
         </td>
     </tr>
@@ -252,18 +257,24 @@ $upload = UploadJob::view(UploadJob::read(), $active);
 <script>
 (() => {
     const backupForm = document.getElementById('chestnov-backup-settings');
-    const send = backupForm.querySelector('button[value="send"]');
+    const send = document.getElementById('chestnov-upload-action');
     const meter = document.getElementById('chestnov-upload-meter');
     const uploadNotice = document.getElementById('chestnov-upload-notice');
     let poll;
     let sequence = 0;
+    let changing = false;
     async function updateUpload(command = 'status') {
+        if (changing) return;
+        changing = command !== 'status';
         const current = ++sequence;
         clearTimeout(poll);
-        if (command === 'start') send.disabled = true;
+        if (changing) {
+            send.disabled = true;
+            send.textContent = command === 'start' ? 'Отменить' : 'Останавливаем…';
+        }
         let delay = 5000;
         try {
-            const body = new URLSearchParams({chestnov_upload: command, sessid: BX.bitrix_sessid()});
+            const body = new URLSearchParams({chestnov_upload: command, upload_id: backupForm.elements.upload_id.value, sessid: BX.bitrix_sessid()});
             const response = await fetch(location.href, {method: 'POST', body, cache: 'no-store'});
             const result = await response.json();
             if (current !== sequence) return;
@@ -276,8 +287,11 @@ $upload = UploadJob::view(UploadJob::read(), $active);
             meter.querySelector('progress').value = state.percent;
             meter.querySelector('span').textContent = state.percent + '% · ' + mib(state.bytes) + ' из ' + mib(state.total) + ' МиБ'
                 + (state.volume ? ' · том ' + state.volume + ' из ' + state.volumes : '');
-            send.disabled = !state.active || state.busy;
-            if (command === 'start' || uploadNotice.dataset.failed) {
+            backupForm.elements.upload_id.value = state.id;
+            send.value = state.busy ? 'cancel_upload' : 'send';
+            send.textContent = state.busy ? (state.canCancel ? 'Отменить' : 'Останавливаем…') : 'Выгрузить последнюю копию';
+            send.disabled = state.busy ? !state.canCancel : !state.active;
+            if (changing || uploadNotice.dataset.failed || !state.busy) {
                 uploadNotice.textContent = result.notice === state.message ? '' : result.notice;
                 delete uploadNotice.dataset.failed;
             }
@@ -287,7 +301,10 @@ $upload = UploadJob::view(UploadJob::read(), $active);
             uploadNotice.textContent = error instanceof SyntaxError ? 'Обновите страницу и проверьте авторизацию.' : error.message;
             uploadNotice.dataset.failed = '1';
         } finally {
-            if (current === sequence && !document.hidden) poll = setTimeout(updateUpload, delay);
+            if (current === sequence) {
+                changing = false;
+                if (!document.hidden) poll = setTimeout(updateUpload, delay);
+            }
         }
     }
     document.addEventListener('visibilitychange', () => {
@@ -304,9 +321,9 @@ $upload = UploadJob::view(UploadJob::read(), $active);
     updateRetentionField();
     backupForm.addEventListener('submit', async function (event) {
         const button = event.submitter;
-        if (button?.value === 'send') {
+        if (button === send) {
             event.preventDefault();
-            updateUpload('start');
+            updateUpload(send.value === 'send' ? 'start' : 'cancel');
             return;
         }
         if (button?.value !== 'probe') return;
