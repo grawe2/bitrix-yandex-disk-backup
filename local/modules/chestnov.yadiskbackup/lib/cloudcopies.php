@@ -19,16 +19,38 @@ final class CloudCopies
 
     public function copies(): array
     {
-        $names = [];
+        return array_keys($this->folderIds());
+    }
+
+    public function folderIds(): array
+    {
+        $folders = [];
         if ($this->disk->info($this->root)) {
             foreach ($this->disk->children($this->root) as $item) {
                 if ($this->complete($item) && preg_match(self::FOLDER, $item['name'])) {
-                    $names[] = $item['name'];
+                    $folders[$item['name']] = $item['resource_id'] ?? '';
                 }
             }
         }
-        rsort($names, SORT_STRING);
-        return $names;
+        krsort($folders, SORT_STRING);
+        return $folders;
+    }
+
+    public function moveToTrash(string $folder, string $expectedId): void
+    {
+        if ($expectedId === '' || !preg_match(self::FOLDER, $folder)) {
+            throw new \RuntimeException('Обновите список и выберите копию для удаления.');
+        }
+        $pending = Download::pending();
+        if ($pending && $pending['root'] === $this->root && $pending['folder'] === $folder) {
+            throw new \RuntimeException('Для этой копии начато скачивание. Завершите или отмените его перед удалением.');
+        }
+        $path = $this->root . '/' . $folder;
+        $info = $this->disk->info($path);
+        if (!$this->complete($info) || ($info['resource_id'] ?? '') !== $expectedId) {
+            throw new \RuntimeException('Копия изменилась или уже удалена. Обновите список.');
+        }
+        $this->disk->remove($path);
     }
 
     public function manifest(string $folder): array

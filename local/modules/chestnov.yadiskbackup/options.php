@@ -60,8 +60,10 @@ if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
         $cmd = $request->getPost('chestnov_cloud');
         $root = '/' . Settings::folder($config['folder']);
         $disk = new Disk($cmd === 'cancel' ? '' : Settings::token($config));
+        $catalog = new CloudCopies($disk, $root);
         if ($cmd === 'list') {
-            $result = ['copies' => (new CloudCopies($disk, $root))->copies(), 'pending' => Download::pending()];
+            $ids = $catalog->folderIds();
+            $result = ['copies' => array_keys($ids), 'ids' => $ids, 'pending' => Download::pending()];
         } else {
             $service = new Download($disk, $root, Backups::directory());
             $db = Application::getConnection();
@@ -71,12 +73,26 @@ if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
             }
             try {
                 $id = (string)$request->getPost('job');
-                $result = match ($cmd) {
-                    'start' => $service->start((string)$request->getPost('folder')),
-                    'step' => $service->step($id),
-                    'cancel' => $service->cancel($id),
-                    default => throw new RuntimeException('Неизвестная операция.'),
-                };
+                if ($cmd === 'trash') {
+                    if (!$db->lock(Settings::ID, 0)) {
+                        throw new RuntimeException('Агент выполняет шаг выгрузки. Повторите удаление после его завершения.');
+                    }
+                    try {
+                        $folder = (string)$request->getPost('folder');
+                        $catalog->moveToTrash($folder, (string)$request->getPost('resource_id'));
+                        Journal::record('Удаление копии', "Копия $folder перемещена в корзину Яндекс Диска.");
+                        $result = ['removed' => $folder];
+                    } finally {
+                        $db->unlock(Settings::ID);
+                    }
+                } else {
+                    $result = match ($cmd) {
+                        'start' => $service->start((string)$request->getPost('folder')),
+                        'step' => $service->step($id),
+                        'cancel' => $service->cancel($id),
+                        default => throw new RuntimeException('Неизвестная операция.'),
+                    };
+                }
             } finally {
                 $db->unlock($lock);
             }

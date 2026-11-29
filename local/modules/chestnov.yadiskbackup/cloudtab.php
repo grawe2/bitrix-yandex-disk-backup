@@ -38,7 +38,7 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
     function busy(value) {
         running = value;
         refresh.disabled = value;
-        copies.querySelectorAll('button').forEach(button => { button.disabled = value; });
+        copies.querySelectorAll('button').forEach(button => { button.disabled = value || button.dataset.unavailable === '1'; });
     }
 
     function draw(state) {
@@ -78,16 +78,31 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
         }
     }
 
-    async function list() {
+    async function moveToTrash(folder, resourceId) {
+        if (running || !window.confirm('Переместить копию «' + folder + '» со всеми томами в корзину Яндекс Диска?')) return;
+        busy(true);
+        status.textContent = 'Удаляем копию ' + folder + '…';
+        try {
+            await request('trash', {folder, resource_id: resourceId});
+            await list('Копия «' + folder + '» перемещена в корзину Яндекс Диска.');
+        } catch (error) {
+            status.textContent = error.message;
+        } finally {
+            busy(false);
+        }
+    }
+
+    async function list(notice = '') {
         busy(true);
         status.textContent = 'Читаем список с Яндекс Диска…';
         try {
-            const {copies: folders, pending} = await request('list');
+            const {copies: folders, ids, pending} = await request('list');
             copies.replaceChildren();
             job = pending?.id || '';
             cancel.hidden = !job;
-            status.textContent = pending ? 'Приостановлено скачивание ' + pending.folder + '.'
+            const summary = pending ? 'Приостановлено скачивание ' + pending.folder + '.'
                 : (folders.length ? '' : 'В выбранной папке пока нет завершённых копий модуля.');
+            status.textContent = [notice, summary].filter(Boolean).join(' ');
             if (!folders.length) return;
             const table = document.createElement('table');
             table.className = 'adm-list-table';
@@ -114,11 +129,18 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
                 button.className = 'adm-btn';
                 button.textContent = pending?.folder === folder ? 'Продолжить скачивание' : 'Скачать на сайт';
                 button.addEventListener('click', () => download(folder, button));
-                cell.append(button);
+                const remove = document.createElement('button');
+                remove.type = 'button';
+                remove.className = 'adm-btn';
+                remove.textContent = 'Удалить';
+                remove.setAttribute('aria-label', 'Удалить копию ' + folder);
+                if (!ids?.[folder]) remove.dataset.unavailable = '1';
+                remove.addEventListener('click', () => moveToTrash(folder, ids[folder]));
+                cell.append(button, ' ', remove);
             }
             copies.append(table);
         } catch (error) {
-            status.textContent = error.message;
+            status.textContent = [notice, error.message].filter(Boolean).join(' ');
         } finally {
             busy(false);
         }
@@ -142,7 +164,7 @@ if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['US
             cancel.disabled = false;
         }
     });
-    refresh.addEventListener('click', list);
+    refresh.addEventListener('click', () => list());
     const observer = new IntersectionObserver(entries => {
         if (entries.some(entry => entry.isIntersecting)) {
             observer.disconnect();

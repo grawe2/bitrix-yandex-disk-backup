@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Chestnov\YaDiskBackup;
 
+use Bitrix\Main\Application;
 use Bitrix\Main\Config\Option;
 use RuntimeException;
 
@@ -13,7 +14,11 @@ final class Download
 
     private static function state(): array
     {
-        return json_decode(Option::get(Settings::ID, 'download', '[]'), true, 512, JSON_THROW_ON_ERROR);
+        // После получения блокировки читаем актуальное состояние, в том числе при удалении копии из другой вкладки.
+        $row = Application::getConnection()->query(
+            "SELECT VALUE FROM b_option WHERE MODULE_ID = 'chestnov.yadiskbackup' AND NAME = 'download'"
+        )->fetch();
+        return $row ? json_decode((string)reset($row), true, 512, JSON_THROW_ON_ERROR) : [];
     }
 
     private static function save(array $state): void

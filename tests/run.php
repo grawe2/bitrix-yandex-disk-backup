@@ -217,7 +217,8 @@ namespace {
             }
             public function unlock($name) { if ($name === Settings::ID) { $this->available = true; } }
             public function query($sql) {
-                $this->optionName = str_contains($sql, "'upload_cancel'") ? 'upload_cancel' : 'upload_job';
+                preg_match("/NAME = '([^']+)'/", $sql, $match);
+                $this->optionName = $match[1];
                 return $this;
             }
             public function fetch() {
@@ -312,10 +313,23 @@ namespace {
         file_put_contents("$dir/$small", str_repeat('A', 4 * 1048576 + 7));
         file_put_contents("$dir/$small.1", 'second');
         $source = Backups::scan($dir)[$small];
-        $transfer->step($root, $dir, $source, null);
-        $transfer->step($root, $dir, $source, null);
         $folder = $source['date'];
         $path = "$root/$folder";
+        $transfer->step($root, $dir, $source, null);
+        $disk->observeUpload = static function () use ($disk, $path, $small): void {
+            --$disk->nodes["$path/$small"]['size'];
+        };
+        try { $transfer->step($root, $dir, $source, 1); throw new LogicException('final size mismatch expected'); }
+        catch (RuntimeException $e) {
+            check(str_contains($e->getMessage(), "$small не совпал: на сайте 4194311 байт, на Диске 4194310 байт"),
+                'final verification reports both sizes when an earlier volume is truncated during the last upload');
+        }
+        check(($disk->info($path)['custom_properties']['chestnov_complete'] ?? '') !== 'Y' && $disk->info("$root/" . $copy['date']),
+            'failed integrity check prevents completion and rotation');
+        $disk->observeUpload = null;
+        $transfer->step($root, $dir, $source, null);
+        check($disk->info($path)['custom_properties']['chestnov_complete'] === 'Y' && end($disk->sent) === "$path/$small",
+            'retry repairs the truncated volume and verifies the whole copy');
         $sent = count($disk->sent);
         $renamed = 'site_20261130_050000_full_renamed.tar';
         rename("$dir/$small", "$dir/$renamed");
@@ -334,6 +348,9 @@ namespace {
         check($cloud->copies()[0] === $folder && count($cloud->copies()) === 2, 'cloud catalog lists only complete backup folders');
         $down = new Download($disk, $root, $dir);
         $job = $down->start($folder);
+        $resourceId = $cloud->folderIds()[$folder];
+        try { $cloud->moveToTrash($folder, $resourceId); throw new LogicException('active download deletion expected to fail'); }
+        catch (RuntimeException $e) { check(str_contains($e->getMessage(), 'скачивание') && $disk->info($path), 'download in progress protects its cloud folder'); }
         $id = $job['id'];
         $disk->interrupt = true;
         try { $down->step($id); throw new LogicException('expected interruption'); } catch (RuntimeException $e) {}
@@ -365,6 +382,11 @@ namespace {
         check($source['fingerprint'] === $changed['fingerprint']
             && $disk->nodes["$path/$small.1"]['sha256'] === hash('sha256', 'second')
             && count($cloud->copies()) === 3, 'changed content with identical names, sizes and timestamps preserves both backups');
+        try { $cloud->moveToTrash($folder, 'previous-id'); throw new LogicException('stale delete expected to fail'); }
+        catch (RuntimeException $e) { check(str_contains($e->getMessage(), 'изменилась') && $disk->info($path), 'stale row cannot remove a replacement folder'); }
+        $cloud->moveToTrash($folder, $resourceId);
+        check(!in_array($folder, $cloud->copies(), true) && !$disk->info("$path/$small.1") && count($cloud->copies()) === 2
+            && is_file("$dir/$small"), 'manual deletion affects only the selected cloud backup and its volumes');
         Backups::recordSuccess(['arc_name' => "$dir/$small"]);
         $background = new MemoryDisk();
         Agent::run($background);

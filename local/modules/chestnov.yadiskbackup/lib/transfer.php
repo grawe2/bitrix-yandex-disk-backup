@@ -42,7 +42,7 @@ final class Transfer
             if ($limit !== null && ($this->disk->info($path)['custom_properties']['chestnov_owner'] ?? '') === $this->owner) {
                 $this->rotate($root, $limit, $path);
             }
-            return [true, "Копия уже есть на Диске. SHA-256 всех томов совпадает. Папка: $path"];
+            return [true, "Копия уже есть на Диске. Размеры и SHA-256 всех томов совпадают. Папка: $path"];
         }
         $contentHash = static fn(): string => hash('sha256', implode('', array_map($localHash, $copy['parts'])));
         $path = $this->destination($root, $copy, $contentHash);
@@ -79,10 +79,7 @@ final class Transfer
                 fclose($stream);
             }
             $this->checkpoint?->__invoke();
-            $stored = $this->disk->info($remote);
-            if (($stored['size'] ?? null) !== $part['size'] || ($stored['sha256'] ?? '') !== $localHash($part)) {
-                throw new RuntimeException('Диск не подтвердил размер и SHA-256 загруженного тома.');
-            }
+            $this->verifyPart($part, $this->disk->info($remote), $localHash);
             $uploaded = true;
             $confirmed += $part['size'];
             if ($progress !== null) {
@@ -90,15 +87,17 @@ final class Transfer
             }
         }
         $this->checkSource($directory, $copy);
-        $expected = array_column($copy['parts'], 'name');
-        $actual = [];
+        $remaining = array_column($copy['parts'], null, 'name');
         foreach ($this->disk->children($path) as $item) {
-            $actual[] = $item['name'];
+            $name = $item['name'];
+            if (!isset($remaining[$name])) {
+                throw new RuntimeException("В папке копии на Диске обнаружен неожиданный файл: $name.");
+            }
+            $this->verifyPart($remaining[$name], $item, $localHash);
+            unset($remaining[$name]);
         }
-        sort($expected, SORT_STRING);
-        sort($actual, SORT_STRING);
-        if ($expected !== $actual) {
-            throw new RuntimeException('В папке на Диске обнаружено расхождение в списке томов.');
+        if ($remaining) {
+            throw new RuntimeException('На Диске отсутствует том ' . array_key_first($remaining) . '.');
         }
         $hash = $contentHash();
         $this->checkpoint?->__invoke();
@@ -106,7 +105,21 @@ final class Transfer
         if ($limit !== null) {
             $this->rotate($root, $limit, $path);
         }
-        return [true, "Копия проверена. Томов: $total. Папка: $path"];
+        return [true, "Размеры и SHA-256 всех томов совпадают. Проверено томов: $total. Папка: $path"];
+    }
+
+    private function verifyPart(array $part, array $stored, \Closure $localHash): void
+    {
+        $name = $part['name'];
+        if (($stored['type'] ?? '') !== 'file' || !is_int($stored['size'] ?? null)) {
+            throw new RuntimeException("Диск не подтвердил наличие файла и размер тома $name.");
+        }
+        if ($stored['size'] !== $part['size']) {
+            throw new RuntimeException("Размер тома $name не совпал: на сайте {$part['size']} байт, на Диске {$stored['size']} байт.");
+        }
+        if (($stored['sha256'] ?? '') !== $localHash($part)) {
+            throw new RuntimeException("Диск не подтвердил SHA-256 тома $name.");
+        }
     }
 
     private function checkSource(string $directory, array $copy): void
