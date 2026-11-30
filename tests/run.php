@@ -248,6 +248,11 @@ namespace {
             public function commitTransaction() {}
             public function rollbackTransaction() {}
         };
+        check(str_contains(optionsPage($moduleDir, []), 'Сохраните токен, чтобы узнать объём Диска.'), 'quota prompts for a saved token');
+        $quotaRequest = ['chestnov_cloud' => 'quota', 'token' => 'unsaved-token'];
+        check(isset(uploadRequest($moduleDir, $quotaRequest)['error'])
+            && str_contains(uploadRequest($moduleDir, $quotaRequest + ['valid_session' => true])['error'], 'Введите токен'),
+            'quota requires a valid session and ignores a token sent with the request');
         \Bitrix\Main\Config\Option::set(Settings::ID, 'settings', '{"interval":30}');
         check(!Agent::isActive() && str_contains(Agent::execute([])[1], 'Модуль выключен'), 'legacy active agent requires explicit activation');
         check((bool)preg_match('/id="chestnov-active"[^>]*>/',

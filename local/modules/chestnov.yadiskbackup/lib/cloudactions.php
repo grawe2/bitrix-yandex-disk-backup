@@ -11,6 +11,9 @@ final class CloudActions
 {
     public static function execute(string $command, array $config, string $folder, string $job, string $resourceId): ?array
     {
+        if ($command === 'quota') {
+            return (new Disk(Settings::token($config)))->quota();
+        }
         $files = new DownloadFiles(Backups::directory());
         if ($command === 'status') {
             return $files->status();

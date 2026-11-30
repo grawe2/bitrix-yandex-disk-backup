@@ -61,6 +61,11 @@ class Disk implements DiskReader, UploadStorage
 
     public function freeBytes(): int
     {
+        return $this->quota()['free'];
+    }
+
+    public function quota(): array
+    {
         try {
             $quota = $this->request('GET', '', ['fields' => 'total_space,used_space']);
         } catch (RuntimeException $e) {
@@ -69,10 +74,12 @@ class Disk implements DiskReader, UploadStorage
             }
             throw $e;
         }
-        if (!is_int($quota['total_space'] ?? null) || !is_int($quota['used_space'] ?? null)) {
+        $total = $quota['total_space'] ?? null;
+        $used = $quota['used_space'] ?? null;
+        if (!is_int($total) || !is_int($used) || $total < 0 || $used < 0) {
             throw new RuntimeException('Диск не сообщил объём свободного места.');
         }
-        return max(0, $quota['total_space'] - $quota['used_space']);
+        return ['total' => $total, 'used' => $used, 'free' => max(0, $total - $used)];
     }
 
     public function mkdir(string $path): void

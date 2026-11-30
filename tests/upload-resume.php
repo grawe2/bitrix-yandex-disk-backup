@@ -86,6 +86,15 @@ namespace {
         return '{"total_space":10737418240,"used_space":4294967296}';
     }];
     verify($disk->freeBytes() === 6442450944, 'free space uses 64-bit account quota');
+    foreach ([[4294967296, 6442450944], [11811160064, 0]] as [$used, $free]) {
+        MockRequest::$script = [static function ($request) use ($used): string {
+            verify($request->options[CURLOPT_CUSTOMREQUEST] === 'GET', 'quota only reads account data');
+            $request->code = 200;
+            return json_encode(['total_space' => 10737418240, 'used_space' => $used], JSON_THROW_ON_ERROR);
+        }];
+        verify($disk->quota() === ['total' => 10737418240, 'used' => $used, 'free' => $free], 'account quota keeps all three values and clamps free space');
+    }
+    echo "OK account quota, including over-quota accounts\n";
     $disk->trackUpload(null, $remember);
     MockRequest::$script = [$issueLink, $firstPut];
     try { $disk->upload($path, $stream, $size); throw new LogicException('expected timeout'); }

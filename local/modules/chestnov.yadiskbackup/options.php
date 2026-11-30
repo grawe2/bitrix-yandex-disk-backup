@@ -259,6 +259,13 @@ $health = UploadJob::health($config);
             </div>
         </td>
     </tr>
+    <tr>
+        <td>Место на Яндекс Диске</td>
+        <td>
+            <span id="chestnov-disk-quota" role="status"><?= $config['secret'] === '' ? 'Сохраните токен, чтобы узнать объём Диска.' : 'Загружаем данные…' ?></span>
+            <button id="chestnov-refresh-quota" class="adm-btn" type="button" aria-label="Обновить данные о месте на Яндекс Диске" <?= $config['secret'] === '' ? 'hidden' : '' ?>>Обновить</button>
+        </td>
+    </tr>
     <tr class="heading"><td colspan="2">Расписание и хранение</td></tr>
     <tr>
         <td><label for="chestnov-interval">Интервал проверки, минут</label></td>
@@ -312,6 +319,32 @@ $health = UploadJob::health($config);
 <script>
 (() => {
     const backupForm = document.getElementById('chestnov-backup-settings');
+    const refreshQuota = document.getElementById('chestnov-refresh-quota');
+    const quotaStatus = document.getElementById('chestnov-disk-quota');
+    async function loadQuota() {
+        refreshQuota.disabled = true;
+        quotaStatus.textContent = 'Загружаем данные…';
+        try {
+            const body = new URLSearchParams({chestnov_cloud: 'quota', sessid: BX.bitrix_sessid()});
+            const response = await fetch(location.href, {method: 'POST', body, cache: 'no-store'});
+            const data = await response.json();
+            if (!response.ok || data.error) throw new Error(data.error || 'Не удалось получить данные о месте на Диске.');
+            const {total, used, free} = data.result;
+            const format = bytes => {
+                const size = bytes >= 1073741824 ? bytes / 1073741824 : bytes / 1048576;
+                return size.toLocaleString('ru', {maximumFractionDigits: 2}) + (bytes >= 1073741824 ? ' ГиБ' : ' МиБ');
+            };
+            quotaStatus.textContent = 'Всего ' + format(total) + ' · Занято ' + format(used) + ' · Свободно ' + format(free);
+        } catch (error) {
+            quotaStatus.textContent = error instanceof SyntaxError ? 'Обновите страницу и проверьте авторизацию.' : error.message;
+        } finally {
+            refreshQuota.disabled = false;
+        }
+    }
+    if (!refreshQuota.hidden) {
+        refreshQuota.addEventListener('click', loadQuota);
+        loadQuota();
+    }
     const journal = document.getElementById('chestnov-journal-entries');
     const journalStatus = document.getElementById('chestnov-journal-status');
     let journalRevision = 0;
