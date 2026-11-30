@@ -104,6 +104,7 @@ namespace {
         public static function RemoveModuleAgents($module) { self::$rows = []; }
     }
     const B_PROLOG_INCLUDED = true;
+    const LANGUAGE_ID = 'ru';
     class CAdminMessage {
         public static function ShowMessage(array $message) { echo $message['MESSAGE']; }
     }
@@ -576,8 +577,57 @@ namespace {
         Backups::recordSuccess(['arc_name' => "$dir/site_20261130_100000_final.tar"]);
         Agent::run($background);
         check(UploadJob::read()['archive'] === 'site_20261130_100000_final.tar' && UploadJob::read()['state'] === 'done', 'new automatic backup still runs after cancellation');
+        $GLOBALS['APPLICATION'] = new class {
+            public string $message = '';
+            public function GetCurPage() { return '/bitrix/admin/partner_modules.php'; }
+            public function IncludeAdminFile($title, $path) { include $path; }
+            public function ThrowException($message) { $this->message = $message; }
+            public function GetException() { return $this; }
+            public function GetString() { return $this->message; }
+        };
+        $confirm = ['chestnov_uninstall' => 'Y', 'step' => '2', 'valid_session' => true];
+        foreach ([[], ['chestnov_uninstall' => 'Y', 'step' => '2']] as $post) {
+            \Bitrix\Main\Context::$post = $post;
+            ob_start();
+            $installer->DoUninstall();
+            $form = ob_get_clean();
+            check(ModuleManager::$installed && CAgent::$rows && str_contains($form, 'name="delete_settings" value="Y" checked')
+                && str_contains($form, 'name="delete_journal" value="Y" checked'), 'preview and invalid session only show uninstall choices');
+        }
+        \Bitrix\Main\Context::$post = $confirm + ['delete_settings' => 'Y', 'delete_journal' => 'Y'];
+        Application::$connection->available = false;
+        ob_start();
         $installer->DoUninstall();
-        check(!ModuleManager::$installed && !EventManager::$events && !CAgent::$rows, 'uninstallation cleans registration');
+        $busy = ob_get_clean();
+        check(ModuleManager::$installed && CAgent::$rows && str_contains($busy, 'повторите удаление'), 'active transfer prevents partial uninstall');
+        Application::$connection->available = true;
+        $option = \Bitrix\Main\Config\Option::class;
+        $settings = $option::get(Settings::ID, 'settings');
+        $owner = $option::get(Settings::ID, 'owner');
+        foreach ([[false, false], [false, true], [true, false], [true, true]] as [$deleteSettings, $deleteJournal]) {
+            $option::set(Settings::ID, 'settings', $settings);
+            $option::set(Settings::ID, 'owner', $owner);
+            $option::set(Settings::ID, 'upload_job', '{"state":"queued"}');
+            $option::set(Settings::ID, 'download', '{"id":"testjob","root":"/test","folder":"test","base":"restore.tar","parts":[{}]}');
+            file_put_contents("$dir/.chestnov-testjob-0.part", 'unfinished');
+            $other = ['MODULE_ID' => 'main', 'AUDIT_TYPE_ID' => 'OTHER'];
+            \Bitrix\Main\Diag\EventLogger::$rows = [$other, ['MODULE_ID' => Settings::ID, 'AUDIT_TYPE_ID' => 'CHESTNOV_BACKUP_OPERATION']];
+            \Bitrix\Main\Context::$post = $confirm;
+            if ($deleteSettings) { \Bitrix\Main\Context::$post['delete_settings'] = 'Y'; }
+            if ($deleteJournal) { \Bitrix\Main\Context::$post['delete_journal'] = 'Y'; }
+            $installer->DoUninstall();
+            check(!ModuleManager::$installed && !EventManager::$events && !CAgent::$rows
+                && $option::get(Settings::ID, 'settings') === ($deleteSettings ? '' : $settings)
+                && $option::get(Settings::ID, 'owner') === ($deleteSettings ? '' : $owner)
+                && $option::get(Settings::ID, 'upload_job') === '' && $option::get(Settings::ID, 'download') === ''
+                && !file_exists("$dir/.chestnov-testjob-0.part") && is_file("$dir/$small")
+                && count(\Bitrix\Main\Diag\EventLogger::$rows) === ($deleteJournal ? 1 : 2)
+                && \Bitrix\Main\Diag\EventLogger::$rows[0] === $other, 'uninstall respects settings and journal choices and preserves archives');
+            $installer->DoInstall();
+            check(!Agent::isActive() && ($deleteSettings || Settings::read()['secret'] !== '')
+                && CAgent::$rows[1]['AGENT_INTERVAL'] === Settings::read()['interval'] * 60,
+                'reinstall starts disabled and honours saved token and interval');
+        }
         echo 'Peak memory: ' . memory_get_peak_usage(true) . " bytes\n";
     } finally {
         foreach (new DirectoryIterator($dir) as $file) {
