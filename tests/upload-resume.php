@@ -35,8 +35,7 @@ namespace Chestnov\YaDiskBackup {
 
 namespace {
     use Chestnov\YaDiskBackup\{Disk, Settings, MockRequest};
-    require dirname(__DIR__) . '/local/modules/chestnov.yadiskbackup/lib/settings.php';
-    require dirname(__DIR__) . '/local/modules/chestnov.yadiskbackup/lib/disk.php';
+    require __DIR__ . '/bootstrap.php';
 
     function verify(bool $ok, string $message): void {
         if (!$ok) { throw new LogicException($message); }
@@ -105,6 +104,26 @@ namespace {
         $disk->upload($path, $stream, $size, static function ($bytes) use (&$progress): void { $progress[] = $bytes; });
         verify(!MockRequest::$script && $progress === $expected, 'request sequence and aggregate progress');
     }
+    foreach (['34', '345'] as $body) {
+        MockRequest::$script = [$issueLink, static function ($request) use ($body): string {
+            verify($request->options[CURLOPT_RANGE] === '3-5', 'range bounds');
+            $request->code = 206;
+            $request->options[CURLOPT_HEADERFUNCTION]($request, "Content-Range: bytes 3-5/10\r\n");
+            $request->options[CURLOPT_WRITEFUNCTION]($request, $body);
+            return '';
+        }];
+        $fragment = fopen('php://temp', 'w+b');
+        try {
+            $disk->downloadRange($path, 3, 3, 10, $fragment);
+            rewind($fragment);
+            verify($body === '345' && stream_get_contents($fragment) === $body, 'only a complete range succeeds');
+        } catch (RuntimeException $error) {
+            verify($body === '34' && str_contains($error->getMessage(), 'диапазон'), 'short range rejected');
+        } finally {
+            fclose($fragment);
+        }
+    }
+    echo "OK complete and truncated download ranges\n";
     fclose($stream);
     echo "OK resumable PUT, server offset, expired link, rejected range and invalid offset\n";
 }

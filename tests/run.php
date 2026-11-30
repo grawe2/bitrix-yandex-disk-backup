@@ -139,7 +139,7 @@ namespace {
     }
 
     $moduleDir = dirname(__DIR__) . '/local/modules/chestnov.yadiskbackup';
-    foreach (['disk', 'backups', 'cloudcopies', 'download', 'settings', 'transfer', 'journal', 'uploadjob', 'agent'] as $name) { require "$moduleDir/lib/$name.php"; }
+    require __DIR__ . '/bootstrap.php';
 
     class MemoryDisk extends Disk {
         public array $nodes = [];
@@ -170,7 +170,11 @@ namespace {
             $this->sent[] = $path;
         }
         public function downloadRange(string $path, int $offset, int $length, int $size, $destination): void {
-            fwrite($destination, substr($this->contents[$path], $offset, $length));
+            $data = $this->contents[$path] ?? '';
+            $chunk = substr($data, $offset, $length);
+            if (strlen($data) !== $size || strlen($chunk) !== $length || fwrite($destination, $chunk) !== $length) {
+                throw new RuntimeException('Incomplete download range');
+            }
             if ($this->interrupt) { throw new RuntimeException('interrupted', -28); }
         }
         public function children(string $path): iterable {
@@ -412,6 +416,13 @@ namespace {
         $down = new Download($disk, $root, $dir);
         $job = $down->start($folder);
         $resourceId = $cloud->folderIds()[$folder];
+        $retentionDisk = clone $disk;
+        $newer = "$root/2026-12-01_12-00-00";
+        $retentionDisk->mkdir($newer);
+        $retentionDisk->tag($newer, ['chestnov_owner' => $owner, 'chestnov_complete' => 'Y']);
+        (new \Chestnov\YaDiskBackup\BackupRetention($retentionDisk, $owner))->rotate($root, 1, $newer);
+        check((bool)$retentionDisk->info($path) && (bool)$retentionDisk->info($newer),
+            'retention preserves the active download even when it exceeds the configured limit');
         try { $cloud->moveToTrash($folder, $resourceId); throw new LogicException('active download deletion expected to fail'); }
         catch (RuntimeException $e) { check(str_contains($e->getMessage(), 'скачивание') && $disk->info($path), 'download in progress protects its cloud folder'); }
         $id = $job['id'];
@@ -419,6 +430,13 @@ namespace {
         try { $down->step($id); throw new LogicException('expected interruption'); } catch (RuntimeException $e) {}
         check($down->start($folder)['bytes'] === 0, 'failed range does not advance confirmed bytes');
         $disk->interrupt = false;
+        $disk->contents["$path/$small"] = 'short';
+        try { $down->step($id); throw new LogicException('expected incomplete range'); }
+        catch (RuntimeException $e) {
+            check($e->getMessage() === 'Incomplete download range' && $down->status()['bytes'] === 0,
+                'short range rejected by storage before confirming progress');
+        }
+        $disk->contents["$path/$small"] = file_get_contents("$dir/$small");
         $partial = $down->step($id);
         check($partial['bytes'] === 4 * 1048576 && $partial['bytes'] < $partial['total']
             && $down->start($folder)['bytes'] === $partial['bytes'], 'range progress resumes after reopening the tab');

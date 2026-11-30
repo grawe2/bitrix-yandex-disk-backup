@@ -8,9 +8,7 @@ use Bitrix\Main\Engine\Response\Json;
 use Bitrix\Main\Loader;
 use Chestnov\YaDiskBackup\Agent;
 use Chestnov\YaDiskBackup\Disk;
-use Chestnov\YaDiskBackup\Download;
-use Chestnov\YaDiskBackup\CloudCopies;
-use Chestnov\YaDiskBackup\Backups;
+use Chestnov\YaDiskBackup\CloudActions;
 use Chestnov\YaDiskBackup\Journal;
 use Chestnov\YaDiskBackup\Settings;
 use Chestnov\YaDiskBackup\UploadJob;
@@ -55,53 +53,13 @@ if ($request->isPost() && $request->getPost('chestnov_cloud') !== null) {
         if (!check_bitrix_sessid()) {
             throw new RuntimeException('Сессия истекла. Обновите страницу.');
         }
-        $cmd = $request->getPost('chestnov_cloud');
-        $root = '/' . Settings::folder($config['folder']);
-        $disk = new Disk(in_array($cmd, ['status', 'cancel'], true) ? '' : Settings::token($config));
-        $service = new Download($disk, $root, Backups::directory());
-        $catalog = new CloudCopies($disk, $root);
-        if ($cmd === 'status') {
-            $result = $service->status();
-        } elseif ($cmd === 'cancel') {
-            $result = $service->requestCancel((string)$request->getPost('job'));
-        } elseif ($cmd === 'step') {
-            throw new RuntimeException('Обновите страницу для перехода к фоновому скачиванию.');
-        } elseif ($cmd === 'list') {
-            $ids = $catalog->folderIds();
-            $result = ['copies' => array_keys($ids), 'ids' => $ids, 'state' => $service->status()];
-        } else {
-            $db = Application::getConnection();
-            $lock = Settings::ID . '.download';
-            if (!$db->lock($lock, 0)) {
-                throw new RuntimeException('Идёт другой шаг скачивания. Повторите через несколько секунд.');
-            }
-            try {
-                if ($cmd === 'trash') {
-                    if (!$db->lock(Settings::ID, 0)) {
-                        throw new RuntimeException('Агент выполняет шаг выгрузки. Повторите удаление после его завершения.');
-                    }
-                    try {
-                        $folder = (string)$request->getPost('folder');
-                        $catalog->moveToTrash($folder, (string)$request->getPost('resource_id'));
-                        $verified = json_decode(Option::get(Settings::ID, 'verified_copy', '[]'), true);
-                        if (($verified['folder'] ?? '') === $folder && $verified['destination'] === UploadJob::destination($config)) {
-                            Option::set(Settings::ID, 'verified_copy', '[]');
-                        }
-                        Journal::record('Удаление копии', "Копия $folder перемещена в корзину Яндекс Диска.");
-                        $result = ['removed' => $folder];
-                    } finally {
-                        $db->unlock(Settings::ID);
-                    }
-                } else {
-                    $result = match ($cmd) {
-                        'start' => $service->enqueue((string)$request->getPost('folder'), $config),
-                        default => throw new RuntimeException('Неизвестная операция.'),
-                    };
-                }
-            } finally {
-                $db->unlock($lock);
-            }
-        }
+        $result = CloudActions::execute(
+            (string)$request->getPost('chestnov_cloud'),
+            $config,
+            (string)$request->getPost('folder'),
+            (string)$request->getPost('job'),
+            (string)$request->getPost('resource_id')
+        );
         $payload = ['result' => $result];
     } catch (Throwable $e) {
         $message = $e instanceof RuntimeException || $e instanceof InvalidArgumentException ? $e->getMessage() : 'Не удалось выполнить запрос. Проверьте журнал сервера.';

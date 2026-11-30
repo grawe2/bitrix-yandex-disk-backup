@@ -5,7 +5,7 @@ namespace Chestnov\YaDiskBackup;
 
 use RuntimeException;
 
-class Disk
+class Disk implements DiskReader, UploadStorage
 {
     private const API = 'https://cloud-api.yandex.net/v1/disk';
     private ?array $uploadSession = null;

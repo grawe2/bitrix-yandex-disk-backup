@@ -3,12 +3,20 @@ declare(strict_types=1);
 
 namespace Chestnov\YaDiskBackup;
 
-use Bitrix\Main\Application;
 use RuntimeException;
 
 final class Transfer
 {
-    public function __construct(private readonly Disk $disk, private readonly string $owner, private readonly ?\Closure $checkpoint = null) {}
+    private readonly RetentionPolicy $retention;
+
+    public function __construct(
+        private readonly UploadStorage $disk,
+        private readonly string $owner,
+        private readonly ?\Closure $checkpoint = null,
+        ?RetentionPolicy $retention = null
+    ) {
+        $this->retention = $retention ?? new BackupRetention($disk, $owner, $checkpoint);
+    }
 
     // Каждый вызов передаёт максимум один том. Подтверждённый прогресс хранится на Диске.
     public function step(string $root, string $directory, array $copy, ?int $limit, ?\Closure $progress = null): array
@@ -24,7 +32,7 @@ final class Transfer
             }
             return $hashes[$name];
         };
-        $catalog = new CloudCopies($this->disk, $root);
+        $catalog = new CloudCatalog($this->disk, $root);
         $sizes = array_column($copy['parts'], 'size');
         foreach ($catalog->copies() as $folder) {
             $this->checkpoint?->__invoke();
@@ -41,7 +49,7 @@ final class Transfer
             $this->checkpoint?->__invoke();
             $path = $root . '/' . $folder;
             if ($limit !== null && ($this->disk->info($path)['custom_properties']['chestnov_owner'] ?? '') === $this->owner) {
-                $this->rotate($root, $limit, $path);
+                $this->retention->rotate($root, $limit, $path);
             }
             return [true, "Копия уже есть на Диске. Размеры и SHA-256 всех томов совпадают. Папка: $path", $folder];
         }
@@ -119,7 +127,7 @@ final class Transfer
         $this->checkpoint?->__invoke();
         $this->disk->tag($path, ['chestnov_complete' => 'Y', 'chestnov_parts' => (string)$total, 'chestnov_content' => $hash]);
         if ($limit !== null) {
-            $this->rotate($root, $limit, $path);
+            $this->retention->rotate($root, $limit, $path);
         }
         return [true, "Размеры и SHA-256 всех томов совпадают. Проверено томов: $total. Папка: $path", basename($path)];
     }
@@ -169,46 +177,5 @@ final class Transfer
             }
         }
         throw new RuntimeException('Имена папок копии уже заняты на Диске.');
-    }
-
-    private function rotate(string $root, int $limit, string $current): void
-    {
-        $owned = [];
-        foreach ($this->disk->children($root) as $item) {
-            $props = $item['custom_properties'] ?? [];
-            if ($item['type'] === 'dir' && ($props['chestnov_owner'] ?? '') === $this->owner && ($props['chestnov_complete'] ?? '') === 'Y'
-                && preg_match('/^\d{4}-\d\d-\d\d_\d\d-\d\d-\d\d(?:_[0-9a-f]{16})?$/D', $item['name'])) {
-                $owned[$root . '/' . $item['name']] = $item['resource_id'] ?? null;
-            }
-        }
-        if (!isset($owned[$current])) {
-            return;
-        }
-        ksort($owned, SORT_STRING);
-        $expired = array_slice($owned, 0, max(0, count($owned) - $limit), true);
-        foreach ($expired as $path => $id) {
-            if ($path === $current || !$id) {
-                continue;
-            }
-            $info = $this->disk->info($path);
-            if (($info['resource_id'] ?? null) !== $id || ($info['custom_properties']['chestnov_owner'] ?? '') !== $this->owner) {
-                throw new RuntimeException('Папка изменилась до очистки. Повторите проверку.');
-            }
-            $db = Application::getConnection();
-            $lock = Settings::ID . '.download';
-            if (!$db->lock($lock, 0)) {
-                continue;
-            }
-            try {
-                $download = Download::pending();
-                if ($download && $download['root'] . '/' . $download['folder'] === $path) {
-                    continue;
-                }
-                $this->checkpoint?->__invoke();
-                $this->disk->remove($path);
-            } finally {
-                $db->unlock($lock);
-            }
-        }
     }
 }
