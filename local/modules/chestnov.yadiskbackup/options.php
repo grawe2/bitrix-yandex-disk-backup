@@ -7,10 +7,12 @@ use Bitrix\Main\Context;
 use Bitrix\Main\Engine\Response\Json;
 use Bitrix\Main\Loader;
 use Chestnov\YaDiskBackup\Agent;
+use Chestnov\YaDiskBackup\Backups;
 use Chestnov\YaDiskBackup\Disk;
 use Chestnov\YaDiskBackup\CloudActions;
 use Chestnov\YaDiskBackup\Journal;
 use Chestnov\YaDiskBackup\Settings;
+use Chestnov\YaDiskBackup\UploadEnvironment;
 use Chestnov\YaDiskBackup\UploadJob;
 
 if (!defined('B_PROLOG_INCLUDED') || B_PROLOG_INCLUDED !== true || !$GLOBALS['USER']->IsAdmin()) {
@@ -73,6 +75,8 @@ $displayActive = $active;
 $notice = '';
 $noticeIsError = false;
 $action = null;
+$stage = '';
+$environment = '';
 $escape = static fn(mixed $s): string => htmlspecialchars((string)$s, ENT_QUOTES | ENT_SUBSTITUTE, 'UTF-8');
 $journalAction = $request->getPost('chestnov_journal');
 if ($request->isPost() && in_array($journalAction, ['page', 'clear'], true)) {
@@ -103,12 +107,24 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
             throw new RuntimeException('Сессия истекла. Обновите страницу.');
         }
         $action = $request->getPost('chestnov_action');
+        if ($action === 'probe' || $action === 'check_archive') {
+            $stage = 'Чтение параметров PHP админки';
+            $environment = ' ' . UploadEnvironment::summary();
+        }
         if ($action === 'send') {
             $notice = Agent::enqueue($config);
             $noticeIsError = str_starts_with($notice, 'Ошибка.');
         } elseif ($action === 'cancel_upload') {
             $notice = Agent::cancel((string)$request->getPost('upload_id'));
+        } elseif ($action === 'check_archive') {
+            $stage = 'Выбор подтверждённого локального архива';
+            $copy = Backups::latest();
+            $stage = 'Проверка чтения локальных томов';
+            Backups::checkReadable($copy, Backups::directory());
+            $notice = Backups::summary($copy) . ' Все тома доступны для чтения из админки.';
+            Journal::record('Проверка архива', $notice);
         } elseif (in_array($action, ['save', 'probe'], true)) {
+            $stage = 'Проверка параметров подключения';
             $displayActive = $request->getPost('active') === 'Y';
             $display['logging'] = $request->getPost('logging') === 'Y';
             $display['folder'] = Settings::folder((string)$request->getPost('folder'));
@@ -121,9 +137,11 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
             $display['keep'] = $request->getPost('keep');
             $display['unlimited'] = $request->getPost('unlimited') === 'Y';
             if ($action === 'probe') {
+                $stage = 'Проверка подключения из админки';
                 (new Disk(Settings::token($display)))->probe('/' . $display['folder']);
-                Journal::record('Проверка подключения', 'Диск подтвердил запись и удаление тестового файла.');
-                $notice = 'Подключение работает. Запись в папку разрешена. Данные формы ещё не сохранены.';
+                $notice = 'Папка на Диске доступна. Тестовый файл записан, его служебная метка проверена. Тестовый файл удалён.' . $environment;
+                Journal::record('Проверка подключения', $notice);
+                $notice .= ' Данные формы ещё не сохранены.';
             } else {
                 $display['interval'] = filter_var($display['interval'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 35791394]]);
                 $display['freshHours'] = filter_var($display['freshHours'], FILTER_VALIDATE_INT, ['options' => ['min_range' => 1, 'max_range' => 87600]]);
@@ -157,8 +175,9 @@ if ($request->isPost() && $request->getPost('chestnov_action') !== null) {
     } catch (Throwable $e) {
         $noticeIsError = true;
         $notice = $e instanceof RuntimeException || $e instanceof InvalidArgumentException ? $e->getMessage() : 'Не удалось выполнить операцию.';
-        if ($action === 'probe') {
-            Journal::record('Проверка подключения', $notice, true);
+        if ($action === 'probe' || $action === 'check_archive') {
+            $notice = Journal::failure($stage, $e) . $environment;
+            Journal::record($action === 'probe' ? 'Проверка подключения' : 'Проверка архива', $notice, true);
         }
     }
 }
@@ -254,6 +273,7 @@ $health = UploadJob::health($config);
     <tr>
         <td></td>
         <td><button class="adm-btn" type="submit" name="chestnov_action" value="probe" formnovalidate>Проверить подключение</button>
+            <button class="adm-btn" type="submit" name="chestnov_action" value="check_archive" formnovalidate>Проверить архив</button>
             <div id="chestnov-backup-feedback" class="adm-info-message-wrap" role="status" <?= $notice === '' ? 'hidden' : '' ?>>
                 <div id="chestnov-backup-notice" class="adm-info-message<?= $noticeIsError ? ' adm-info-message-red' : '' ?>"><?= $escape($notice) ?></div>
             </div>
@@ -460,16 +480,22 @@ $health = UploadJob::health($config);
             updateUpload(send.value === 'send' ? 'start' : 'cancel');
             return;
         }
-        if (button?.value !== 'probe') return;
+        if (!['probe', 'check_archive'].includes(button?.value)) return;
         event.preventDefault();
-        const body = new FormData(this);
+        const checkingArchive = button.value === 'check_archive';
+        const body = checkingArchive ? new URLSearchParams({
+            sessid: BX.bitrix_sessid(),
+            journal_page: this.elements.journal_page.value,
+            journal_size: this.elements.journal_size.value
+        }) : new FormData(this);
         const probeRevision = journalRevision;
         body.set(button.name, button.value);
         const notice = document.getElementById('chestnov-backup-notice');
         document.getElementById('chestnov-backup-feedback').hidden = false;
         notice.classList.remove('adm-info-message-red');
-        button.disabled = true;
-        notice.textContent = 'Проверяем запись на Диск…';
+        const checks = this.querySelectorAll('button[value="probe"], button[value="check_archive"]');
+        checks.forEach(check => { check.disabled = true; });
+        notice.textContent = checkingArchive ? 'Проверяем локальные тома…' : 'Проверяем запись на Диск…';
         try {
             const response = await fetch(this.action || location.href, {method: 'POST', body});
             const page = new DOMParser().parseFromString(await response.text(), 'text/html');
@@ -484,7 +510,7 @@ $health = UploadJob::health($config);
             notice.classList.add('adm-info-message-red');
             notice.textContent = 'Нет связи с сервером сайта.';
         } finally {
-            button.disabled = false;
+            checks.forEach(check => { check.disabled = false; });
         }
     });
 })();

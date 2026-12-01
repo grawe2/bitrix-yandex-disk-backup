@@ -8,6 +8,7 @@ use RuntimeException;
 class Disk implements DiskReader, UploadStorage
 {
     private const API = 'https://cloud-api.yandex.net/v1/disk';
+    private const PUBLICATION_TIMEOUT = 1800;
     private ?array $uploadSession = null;
     private ?\Closure $rememberSession = null;
     public function __construct(private readonly string $token) {}
@@ -20,6 +21,7 @@ class Disk implements DiskReader, UploadStorage
 
     private function request(string $method, string $endpoint, array $query = [], ?array $body = null, bool $allowMissing = false): array
     {
+        $operation = $method . ' /disk' . (str_starts_with($endpoint, '/operations/') ? '/operations' : $endpoint);
         $curl = curl_init(self::API . $endpoint . ($query ? '?' . http_build_query($query, '', '&', PHP_QUERY_RFC3986) : ''));
         $headers = ['Authorization: OAuth ' . $this->token, 'Accept: application/json'];
         if ($body !== null) {
@@ -30,28 +32,47 @@ class Disk implements DiskReader, UploadStorage
         $response = curl_exec($curl);
         $code = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
         if ($response === false) {
-            throw new RuntimeException('Не удалось связаться с API Яндекс Диска (cURL ' . curl_errno($curl) . ').', -curl_errno($curl));
+            $errno = curl_errno($curl);
+            throw new RuntimeException("Не удалось связаться с API Яндекс Диска ($operation, cURL $errno).", -$errno);
         }
         if ($code === 404 && $allowMissing) {
             return [];
         }
-        self::checkCode($code);
-        return $response === '' ? [] : json_decode($response, true, 512, JSON_THROW_ON_ERROR);
+        self::checkCode($code, $operation, $response);
+        if ($response === '') {
+            return [];
+        }
+        try {
+            $result = json_decode($response, true, 512, JSON_THROW_ON_ERROR);
+        } catch (\JsonException $e) {
+            throw new RuntimeException("Диск вернул некорректный JSON ($operation, HTTP $code).", 0, $e);
+        }
+        if (!is_array($result)) {
+            throw new RuntimeException("Неожиданный формат ответа Диска ($operation, HTTP $code).");
+        }
+        return $result;
     }
 
-    private static function checkCode(int $code): void
+    private static function checkCode(int $code, string $operation, string $body = ''): void
     {
         if ($code >= 200 && $code < 300) {
             return;
         }
-        throw new RuntimeException(match ($code) {
+        $errorId = json_decode($body, true)['error'] ?? null;
+        $message = match ($code) {
             401 => 'Токен недействителен.',
-            403 => 'Недостаточно прав на Диске.',
+            403 => $operation === 'GET /disk'
+                ? 'Диск отказал в доступе. Проверьте права токена на чтение информации о Диске и доступность аккаунта.'
+                : 'Диск отказал в операции. Проверьте права токена и ограничения аккаунта.',
             507 => 'Недостаточно места на Диске.',
             413 => 'Файл превышает допустимый размер.',
+            423 => $errorId === 'UPLOAD_TRAFFIC_LIMIT_EXCEEDED'
+                ? 'Достигнут лимит загрузки файлов на Диск (UPLOAD_TRAFFIC_LIMIT_EXCEEDED).'
+                : 'Запись на Диск заблокирована. Возможны технические работы или ограничение загрузки.',
             429 => 'Яндекс Диск временно ограничил число запросов.',
-            default => 'Ошибка Яндекс Диска, HTTP ' . $code . '.',
-        }, $code);
+            default => 'Ошибка Яндекс Диска.',
+        };
+        throw new RuntimeException("$message $operation (HTTP $code).", $code);
     }
 
     public function info(string $path): array
@@ -66,14 +87,7 @@ class Disk implements DiskReader, UploadStorage
 
     public function quota(): array
     {
-        try {
-            $quota = $this->request('GET', '', ['fields' => 'total_space,used_space']);
-        } catch (RuntimeException $e) {
-            if ($e->getCode() === 403) {
-                throw new RuntimeException('Токен не позволяет узнать свободное место. Разрешите приложению читать информацию о Диске и сохраните новый токен.', 403, $e);
-            }
-            throw $e;
-        }
+        $quota = $this->request('GET', '', ['fields' => 'total_space,used_space']);
         $total = $quota['total_space'] ?? null;
         $used = $quota['used_space'] ?? null;
         if (!is_int($total) || !is_int($used) || $total < 0 || $used < 0) {
@@ -89,16 +103,28 @@ class Disk implements DiskReader, UploadStorage
 
     public function ensureRoot(string $path): void
     {
-        if (($this->info($path)['type'] ?? '') === 'dir') {
-            return;
-        }
-        try {
-            $this->mkdir($path);
-        } catch (RuntimeException $e) {
-            if ($e->getCode() !== 409 || ($this->info($path)['type'] ?? '') !== 'dir') {
-                throw $e;
+        $info = $this->info($path);
+        if ($info === []) {
+            try {
+                $this->mkdir($path);
+            } catch (RuntimeException $e) {
+                // Между GET и PUT папку мог создать другой процесс.
+                if ($e->getCode() !== 409) {
+                    throw $e;
+                }
+            }
+            $info = $this->info($path);
+            if ($info === []) {
+                throw new FolderNotReady("Диск ещё не подтвердил наличие основной папки $path. Требуется повторная проверка.");
             }
         }
+        if (($info['type'] ?? '') === 'dir') {
+            return;
+        }
+        if (($info['type'] ?? '') === 'file') {
+            throw new RuntimeException("Путь $path занят файлом. Укажите другое имя папки на Яндекс Диске.");
+        }
+        throw new RuntimeException("Диск не подтвердил тип основной папки $path.");
     }
 
     public function tag(string $path, array $properties): void
@@ -109,22 +135,49 @@ class Disk implements DiskReader, UploadStorage
     public function children(string $path): iterable
     {
         $offset = 0;
+        $limit = 100;
+        $total = null;
         do {
             $page = $this->request('GET', '/resources', [
-                'path' => $path, 'limit' => 100, 'offset' => $offset, 'sort' => 'name',
-                'fields' => '_embedded.total,_embedded.items.name,_embedded.items.type,_embedded.items.resource_id,_embedded.items.custom_properties,_embedded.items.size,_embedded.items.sha256',
+                'path' => $path, 'limit' => $limit, 'offset' => $offset, 'sort' => 'name',
+                'fields' => 'type,_embedded.total,_embedded.items.name,_embedded.items.type,_embedded.items.resource_id,_embedded.items.custom_properties,_embedded.items.size,_embedded.items.sha256',
             ]);
-            $items = $page['_embedded']['items'] ?? throw new RuntimeException('Не удалось прочитать содержимое папки.');
-            yield from $items;
+            if (($page['type'] ?? null) !== 'dir') {
+                throw new RuntimeException('Диск не подтвердил, что по этому пути находится папка.');
+            }
+            if (!array_key_exists('_embedded', $page) && ($offset === 0 || $total === null)) {
+                return;
+            }
+            $items = $page['_embedded']['items'] ?? null;
+            $total = $page['_embedded']['total'] ?? $total;
+            if (!is_array($items) || !array_is_list($items) || ($total !== null && (!is_int($total) || $total < 0))
+                || ($items === [] && $total !== null && $offset < $total)) {
+                throw new RuntimeException('Диск вернул неполный список содержимого папки.');
+            }
+            foreach ($items as $item) {
+                if (!is_string($item['name'] ?? null) || !in_array($item['type'] ?? null, ['file', 'dir'], true)) {
+                    throw new RuntimeException('В списке содержимого папки отсутствует имя или тип ресурса.');
+                }
+                yield $item;
+            }
             $offset += count($items);
-        } while ($items && $offset < $page['_embedded']['total']);
+        } while ($total === null ? count($items) === $limit : $offset < $total);
     }
 
     public function upload(string $path, $stream, int $size, ?\Closure $progress = null): void
     {
         $offset = 0;
         $address = null;
-        if (($this->uploadSession['path'] ?? '') === $path) {
+        if (isset($this->uploadSession['acceptedAt'])) {
+            $samePath = $this->uploadSession['path'] === $path;
+            $digest = $samePath ? self::streamHash($stream, $size) : null;
+            $this->checkAccepted($samePath ? static fn(): string => $digest : null);
+            if ($samePath && $digest === $this->uploadSession['sha256']) {
+                return;
+            }
+            $this->saveSession([]);
+        }
+        if (($this->uploadSession['path'] ?? '') === $path && isset($this->uploadSession['link'])) {
             $address = Settings::decrypt($this->uploadSession['link']);
             self::validateUploadUrl($address);
             $offset = $this->acceptedBytes($address, $stream, $size);
@@ -135,13 +188,92 @@ class Disk implements DiskReader, UploadStorage
             }
         }
         try {
-            $this->putUpload($address ?? $this->beginUpload($path), $stream, $size, $offset, $progress);
+            $status = $this->putUpload($address ?? $this->beginUpload($path), $stream, $size, $offset, $progress);
         } catch (RuntimeException $e) {
             if ($address === null || !in_array($e->getCode(), [403, 404, 410, 412, 416], true)) {
                 throw $e;
             }
-            $this->putUpload($this->beginUpload($path), $stream, $size, 0, $progress);
+            $status = $this->putUpload($this->beginUpload($path), $stream, $size, 0, $progress);
         }
+        if ($status === 202) {
+            // Сначала зафиксируем приём тома. При остановке PHP во время хеширования PUT не повторится.
+            $session = $this->uploadSession;
+            unset($session['link']);
+            $session['acceptedAt'] = time();
+            $session['size'] = $size;
+            $this->saveSession($session);
+            $session['sha256'] = self::streamHash($stream, $size);
+            $this->saveSession($session);
+            throw new UploadPending('Диск принял файл (HTTP 202). Ожидается публикация тома ' . basename($path) . '.', $session['sha256']);
+        }
+    }
+
+    private static function streamHash($stream, int $size): string
+    {
+        $context = hash_init('sha256');
+        if (!rewind($stream) || hash_update_stream($context, $stream) !== $size) {
+            throw new RuntimeException('Не удалось вычислить SHA-256 принятого Диском тома.');
+        }
+        return hash_final($context);
+    }
+
+    private function saveSession(array $session): void
+    {
+        $this->uploadSession = $session;
+        $this->rememberSession?->__invoke($session);
+    }
+
+    public function checkAccepted(?\Closure $localHash = null): void
+    {
+        $session = $this->uploadSession;
+        if (!isset($session['acceptedAt'])) {
+            return;
+        }
+        $path = $session['path'];
+        $name = basename($path);
+        if (!isset($session['sha256'])) {
+            if ($localHash === null) {
+                throw new RuntimeException('Для проверки принятого Диском тома нужна локальная контрольная сумма.');
+            }
+            $session['sha256'] = $localHash($name);
+            $this->saveSession($session);
+        }
+        $matches = static fn(array $item): bool => ($item['type'] ?? '') === 'file'
+            && ($item['size'] ?? null) === $session['size'] && ($item['sha256'] ?? '') === $session['sha256'];
+        $expired = time() - $session['acceptedAt'] >= self::PUBLICATION_TIMEOUT;
+        try {
+            if ($matches($this->info($path))) {
+                foreach ($this->children(dirname($path)) as $item) {
+                    if (($item['name'] ?? '') === $name && $matches($item)) {
+                        return;
+                    }
+                }
+            }
+            if (isset($session['operation_id'])) {
+                try {
+                    $operation = $this->request('GET', '/operations/' . rawurlencode($session['operation_id']), allowMissing: true);
+                } catch (RuntimeException $e) {
+                    // Доступность статуса операции зависит от API. Размер и SHA-256 проверяются независимо.
+                    if (!in_array($e->getCode(), [400, 403, 405, 501], true)) {
+                        throw $e;
+                    }
+                    $operation = [];
+                }
+                if (($operation['status'] ?? '') === 'failed') {
+                    $this->saveSession([]);
+                    throw new RuntimeException("Диск сообщил об ошибке публикации тома $name после HTTP 202.");
+                }
+            }
+        } catch (RuntimeException $e) {
+            if (!$expired || !isset($this->uploadSession['acceptedAt'])) {
+                throw $e;
+            }
+        }
+        if ($expired) {
+            $this->saveSession([]);
+            throw new RuntimeException("Диск не подтвердил размер и SHA-256 тома $name за 30 минут после HTTP 202. Повторите выгрузку.");
+        }
+        throw new UploadPending("Ожидается публикация тома $name после HTTP 202. Диск ещё не подтвердил размер и SHA-256.");
     }
 
     private function beginUpload(string $path): string
@@ -149,10 +281,14 @@ class Disk implements DiskReader, UploadStorage
         $link = $this->request('GET', '/resources/upload', ['path' => $path, 'overwrite' => 'true']);
         $address = (string)($link['href'] ?? '');
         self::validateUploadUrl($address);
+        $session = ['path' => $path];
         if ($this->rememberSession !== null) {
-            $this->uploadSession = ['path' => $path, 'link' => Settings::encrypt($address)];
-            ($this->rememberSession)($this->uploadSession);
+            $session['link'] = Settings::encrypt($address);
         }
+        if (is_string($link['operation_id'] ?? null) && preg_match('/^[a-zA-Z0-9_-]{1,256}$/D', $link['operation_id'])) {
+            $session['operation_id'] = $link['operation_id'];
+        }
+        $this->saveSession($session);
         return $address;
     }
 
@@ -192,12 +328,12 @@ class Disk implements DiskReader, UploadStorage
         if (in_array($code, [400, 403, 404, 405, 410, 412, 416, 501], true)) {
             return null;
         }
-        self::checkCode($code);
+        self::checkCode($code, 'HEAD для докачки тома');
         $length = curl_getinfo($curl, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T);
         return $code === 200 && is_int($length) && $length >= 0 && $length <= $size ? $length : null;
     }
 
-    private function putUpload(string $address, $stream, int $size, int $offset, ?\Closure $progress): void
+    private function putUpload(string $address, $stream, int $size, int $offset, ?\Closure $progress): int
     {
         if (fseek($stream, $offset) !== 0) {
             throw new RuntimeException('Не удалось перейти к нужному байту архива.');
@@ -207,19 +343,28 @@ class Disk implements DiskReader, UploadStorage
             $headers[] = 'Content-Range: bytes ' . $offset . '-' . ($size - 1) . '/' . $size;
         }
         $curl = curl_init($address);
-        curl_setopt_array($curl, [CURLOPT_UPLOAD => true, CURLOPT_INFILE => $stream, CURLOPT_INFILESIZE => $size - $offset, CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_LOW_SPEED_LIMIT => 128, CURLOPT_LOW_SPEED_TIME => 90, CURLOPT_HTTPHEADER => $headers]);
+        if (!curl_setopt_array($curl, [CURLOPT_UPLOAD => true, CURLOPT_INFILE => $stream, CURLOPT_INFILESIZE => $size - $offset,
+            CURLOPT_RETURNTRANSFER => true, CURLOPT_CONNECTTIMEOUT => 15, CURLOPT_LOW_SPEED_LIMIT => 128, CURLOPT_LOW_SPEED_TIME => 90,
+            CURLOPT_HTTPHEADER => $headers])) {
+            throw new RuntimeException('cURL не смог настроить отправку файла.');
+        }
         if ($progress !== null) {
-            curl_setopt($curl, CURLOPT_NOPROGRESS, false);
-            curl_setopt($curl, CURLOPT_XFERINFOFUNCTION, static function ($handle, $downloadTotal, $downloaded, $uploadTotal, $uploaded) use ($progress, $size, $offset): int {
+            $callback = static function ($handle, $downloadTotal, $downloaded, $uploadTotal, $uploaded) use ($progress, $size, $offset): int {
                 $progress(min($size, $offset + (int)$uploaded));
                 return 0;
-            });
+            };
+            if (!curl_setopt_array($curl, [CURLOPT_NOPROGRESS => false, UploadEnvironment::progressOption() => $callback])) {
+                throw new RuntimeException('cURL не смог включить передачу сведений о прогрессе.');
+            }
         }
-        if (curl_exec($curl) === false) {
-            throw new RuntimeException('Передача файла прервана (cURL ' . curl_errno($curl) . ').', -curl_errno($curl));
+        $response = curl_exec($curl);
+        if ($response === false) {
+            $errno = curl_errno($curl);
+            throw new RuntimeException("Передача файла прервана (PUT файла, cURL $errno).", -$errno);
         }
-        self::checkCode(curl_getinfo($curl, CURLINFO_RESPONSE_CODE));
+        $status = curl_getinfo($curl, CURLINFO_RESPONSE_CODE);
+        self::checkCode($status, 'PUT файла', $response);
+        return $status;
     }
 
     public function downloadRange(string $path, int $offset, int $length, int $size, $destination): void
@@ -262,7 +407,7 @@ class Disk implements DiskReader, UploadStorage
                 $address = (string)curl_getinfo($curl, CURLINFO_REDIRECT_URL);
                 continue;
             }
-            self::checkCode($code);
+            self::checkCode($code, 'GET диапазона файла');
             if ($received !== $length || !(($code === 206 && $range === "bytes $offset-$end/$size")
                 || ($code === 200 && $offset === 0 && $length === $size))) {
                 throw new RuntimeException('Диск не подтвердил запрошенный диапазон файла.');
@@ -296,27 +441,75 @@ class Disk implements DiskReader, UploadStorage
 
     public function probe(string $root): void
     {
+        UploadEnvironment::check();
         $this->freeBytes();
         $this->ensureRoot($root);
+        // Запрашиваем первую страницу, как при поиске комплектов резервных копий.
+        foreach ($this->children($root) as $item) {
+            break;
+        }
         $path = $root . '/.chestnov-check-' . bin2hex(random_bytes(12));
         $stream = fopen('php://temp', 'w+b');
-        fwrite($stream, 'OK');
-        rewind($stream);
+        if ($stream === false) {
+            throw new RuntimeException('Не удалось создать поток для тестового файла.');
+        }
+        $progressSeen = false;
+        $failure = null;
         try {
-            $this->upload($path, $stream, 2);
+            if (fwrite($stream, 'OK') !== 2 || !rewind($stream)) {
+                throw new RuntimeException('Не удалось подготовить тестовый файл.');
+            }
             try {
-                if (($this->info($path)['size'] ?? null) !== 2) {
-                    throw new RuntimeException('Диск не подтвердил запись тестового файла.');
-                }
-            } finally {
-                try {
-                    $this->remove($path);
-                } catch (RuntimeException $e) {
-                    throw new RuntimeException('Файл записан, но его удаление не подтверждено. ' . $e->getMessage());
+                $this->upload($path, $stream, 2, static function (int $bytes) use (&$progressSeen): void {
+                    $progressSeen = true;
+                });
+            } catch (UploadPending) {
+                for ($attempt = 0; ; ++$attempt) {
+                    try {
+                        $this->checkAccepted();
+                        break;
+                    } catch (UploadPending) {
+                        if ($attempt >= 2) {
+                            throw new RuntimeException('Диск принял тестовый файл (HTTP 202), но ещё не опубликовал его. '
+                                . 'Если после проверки в папке появится файл ' . basename($path) . ', его можно удалить.');
+                        }
+                        usleep(300000);
+                    }
                 }
             }
+            if (!$progressSeen) {
+                throw new RuntimeException('Тестовый файл записан, но cURL не вызвал обработчик прогресса.');
+            }
+            $this->tag($path, ['chestnov_probe' => 'Y']);
+            $info = $this->info($path);
+            if (($info['size'] ?? null) !== 2) {
+                throw new RuntimeException('Диск не подтвердил запись тестового файла.');
+            }
+            if (($info['custom_properties']['chestnov_probe'] ?? '') !== 'Y') {
+                throw new RuntimeException('Диск не подтвердил запись контрольной метки тестового файла (PATCH).');
+            }
+        } catch (\Throwable $e) {
+            $failure = $e;
         } finally {
             fclose($stream);
+            if (($this->uploadSession['path'] ?? '') === $path) {
+                $this->saveSession([]);
+            }
+        }
+        // После обрыва Диск мог уже принять тестовый файл. Ошибка очистки не должна скрывать причину обрыва.
+        try {
+            $this->remove($path);
+        } catch (\Throwable $e) {
+            if ($failure !== null) {
+                throw $failure;
+            }
+            if (!$e instanceof RuntimeException) {
+                throw $e;
+            }
+            throw new RuntimeException('Файл записан, но его удаление не подтверждено. ' . $e->getMessage(), $e->getCode(), $e);
+        }
+        if ($failure !== null) {
+            throw $failure;
         }
     }
 }

@@ -21,7 +21,7 @@ final class UploadJob
 
     public static function pending(array $job): bool
     {
-        return in_array($job['state'] ?? '', ['queued', 'running', 'retry'], true);
+        return in_array($job['state'] ?? '', ['queued', 'running', 'publishing', 'retry'], true);
     }
 
     public static function id(array $job): string
@@ -46,11 +46,16 @@ final class UploadJob
         self::save($job);
     }
 
-    public static function create(string $source, array $settings): array
+    public static function create(string $source, array $settings, array $previous = []): array
     {
-        return ['id' => bin2hex(random_bytes(16)), 'source' => $source, 'state' => 'queued', 'message' => 'В очереди. Ожидание запуска агента.',
+        $job = ['id' => bin2hex(random_bytes(16)), 'source' => $source, 'state' => 'queued', 'message' => 'В очереди. Ожидание запуска агента.',
             'archive' => '', 'bytes' => 0, 'total' => 0, 'volume' => 0, 'volumes' => 0,
             'destination' => self::destination($settings)];
+        if (isset($previous['fingerprint']) && ($previous['destination'] ?? '') === $job['destination']
+            && (!empty($previous['session']) || !empty($previous['createdFolder']))) {
+            $job['previous'] = array_intersect_key($previous, array_flip(['fingerprint', 'session', 'createdFolder']));
+        }
+        return $job;
     }
 
     public static function destination(array $settings): string
@@ -80,8 +85,9 @@ final class UploadJob
         if ($advanced) {
             $telemetry[] = 'Последнее продвижение: ' . date('d.m.Y H:i:s', $advanced);
         }
-        if ($state === 'retry') {
-            $telemetry[] = 'Следующая попытка: ' . date('d.m.Y H:i:s', $job['nextTry']);
+        if ($state === 'retry' || $state === 'publishing') {
+            $label = $state === 'publishing' ? 'Проверка публикации: ' : 'Следующая попытка: ';
+            $telemetry[] = $label . date('d.m.Y H:i:s', $job['nextTry']);
         }
         return [
             'telemetry' => implode(' · ', $telemetry),
@@ -115,18 +121,20 @@ final class UploadJob
     }
 
     // Вызывается агентом под единой блокировкой выгрузки.
-    public static function step(array &$job, array $settings, Disk $disk): bool
+    public static function step(array &$job, array $settings, Disk $disk, ?\Closure $onStage = null): bool
     {
+        $onStage?->__invoke('Проверка настроек задания');
         if ($job['destination'] !== self::destination($settings)) {
             throw new RuntimeException('Папка или токен изменились. Запустите новую выгрузку.');
         }
         $directory = Backups::directory();
+        $onStage?->__invoke('Выбор подтверждённого локального архива');
         if ($job['archive'] === '') {
             $copy = Backups::latest();
             $job['archive'] = $copy['parts'][0]['name'];
             $job['fingerprint'] = $copy['fingerprint'];
             if (($job['previous']['fingerprint'] ?? '') === $job['fingerprint']) {
-                $job['session'] = $job['previous']['session'];
+                $job += array_intersect_key($job['previous'], array_flip(['session', 'createdFolder']));
             }
             unset($job['previous']);
             $job['volumes'] = count($copy['parts']);
@@ -137,9 +145,13 @@ final class UploadJob
                 throw new RuntimeException('Выбранная локальная копия исчезла или изменилась.');
             }
         }
-        $job['state'] = 'running';
-        $job['message'] = 'Проверка томов на Диске.';
-        self::save($job);
+        if (empty($job['sourceChecked'])) {
+            $onStage?->__invoke('Проверка чтения локальных томов');
+            Backups::checkReadable($copy, $directory);
+            $job['sourceChecked'] = true;
+            Journal::record($job['source'], Backups::summary($copy) . ' ' . UploadEnvironment::summary());
+        }
+        $onStage?->__invoke('Подготовка задания выгрузки');
         $checkpoint = static function () use (&$job): void {
             if (self::cancelRequested($job)) {
                 throw new RuntimeException('Выгрузка отменена.');
@@ -149,6 +161,17 @@ final class UploadJob
             $job['session'] = $session;
             self::save($job);
         });
+        $onStage?->__invoke('Проверка публикации принятого тома на Диске');
+        $disk->checkAccepted(static function (string $name) use ($directory, $copy): string {
+            if (!in_array($name, array_column($copy['parts'], 'name'), true)) {
+                throw new RuntimeException('Принятый Диском том отсутствует в выбранной локальной копии.');
+            }
+            return hash_file('sha256', $directory . '/' . $name)
+                ?: throw new RuntimeException('Не удалось вычислить SHA-256 принятого тома.');
+        });
+        $job['state'] = 'running';
+        $job['message'] = 'Проверка томов на Диске.';
+        self::save($job);
         $lastWrite = 0.0;
         $sampleBytes = null;
         $sampleTime = microtime(true);
@@ -182,11 +205,19 @@ final class UploadJob
             $owner = bin2hex(random_bytes(16));
             Option::set(Settings::ID, 'owner', $owner);
         }
-        $result = (new Transfer($disk, $owner, $checkpoint))->step('/' . Settings::folder($settings['folder']),
-            $directory, $copy, $settings['unlimited'] ? null : $settings['keep'], $progress);
+        $rememberFolder = static function (array $folder) use (&$job): void {
+            $job['createdFolder'] = $folder;
+            self::save($job);
+        };
+        $transfer = new Transfer($disk, $owner, $checkpoint, createdFolder: $job['createdFolder'] ?? [], rememberFolder: $rememberFolder);
+        $job['verifiedHashes'] ??= [];
+        $result = $transfer->step('/' . Settings::folder($settings['folder']),
+            $directory, $copy, $settings['unlimited'] ? null : $settings['keep'], $progress, $onStage, $job['verifiedHashes']);
+        $onStage?->__invoke('Сохранение результата выгрузки');
         unset($job['session'], $job['retries'], $job['nextTry']);
         [$done, $message] = $result;
         if ($done) {
+            unset($job['createdFolder'], $job['verifiedHashes']);
             Option::set(Settings::ID, 'verified_copy', json_encode(['destination' => $job['destination'], 'folder' => $result[2], 'verified' => time()], JSON_THROW_ON_ERROR));
             $job['bytes'] = $job['total'];
             $job['volume'] = $job['volumes'];

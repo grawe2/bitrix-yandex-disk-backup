@@ -62,7 +62,7 @@ final class Agent
                 self::status($job['source'], $job['message']);
                 return self::CALLBACK;
             }
-            if (($job['state'] ?? '') === 'retry' && $job['nextTry'] > time()) {
+            if (in_array($job['state'] ?? '', ['retry', 'publishing'], true) && $job['nextTry'] > time()) {
                 $GLOBALS['pPERIOD'] = max(1, $job['nextTry'] - time());
                 return self::CALLBACK;
             }
@@ -78,11 +78,21 @@ final class Agent
                 }
             }
             if (!UploadJob::pending($job)) {
-                $job = UploadJob::create('Агент', $settings);
+                $job = UploadJob::create('Агент', $settings, $job);
                 UploadJob::save($job);
             }
+            $stage = 'Проверка среды PHP агента';
+            $environment = '';
+            $publicationNotice = ($job['state'] ?? '') === 'publishing' ? $job['message'] : null;
             try {
-                $done = UploadJob::step($job, $settings, $disk ?? new Disk(Settings::token($settings)));
+                $environment = ' ' . UploadEnvironment::summary();
+                UploadEnvironment::check();
+                $stage = 'Открытие подключения к Диску';
+                $disk ??= new Disk(Settings::token($settings));
+                $onStage = static function (string $current) use (&$stage): void {
+                    $stage = $current;
+                };
+                $done = UploadJob::step($job, $settings, $disk, $onStage);
                 if (!$done && UploadJob::cancelRequested($job)) {
                     UploadJob::cancel($job);
                 } elseif (!$done) {
@@ -91,10 +101,21 @@ final class Agent
             } catch (Throwable $e) {
                 if (UploadJob::cancelRequested($job)) {
                     UploadJob::cancel($job);
+                } elseif ($e instanceof UploadPending) {
+                    $job['state'] = 'publishing';
+                    $job['message'] = $e->getMessage();
+                    $job['speed'] = 0;
+                    $job['nextTry'] = time() + 15;
+                    $GLOBALS['pPERIOD'] = 15;
+                    UploadJob::save($job);
+                    if ($job['message'] === $publicationNotice) {
+                        return self::CALLBACK;
+                    }
                 } else {
                     $code = $e->getCode();
-                    $message = $e instanceof RuntimeException ? $e->getMessage() : 'Проверьте настройки модуля и журнал сервера.';
-                    if ($e instanceof RuntimeException && ($code < 0 || in_array($code, [408, 425, 429, 500, 502, 503, 504], true))) {
+                    $message = Journal::failure($stage, $e) . $environment;
+                    if ($e instanceof FolderNotReady
+                        || ($e instanceof RuntimeException && ($code < 0 || in_array($code, [408, 425, 429, 500, 502, 503, 504], true)))) {
                         $attempt = min(6, ($job['retries'] ?? 0) + 1);
                         $delay = min(900, 30 * (2 ** ($attempt - 1)));
                         $job['state'] = 'retry';
@@ -139,10 +160,7 @@ final class Agent
             if ($settings['secret'] === '') {
                 return 'Ошибка. Введите и сохраните токен Яндекс Диска.';
             }
-            $job = UploadJob::create($source, $settings);
-            if (isset($previous['session'], $previous['fingerprint']) && $previous['destination'] === $job['destination']) {
-                $job['previous'] = ['session' => $previous['session'], 'fingerprint' => $previous['fingerprint']];
-            }
+            $job = UploadJob::create($source, $settings, $previous);
             $db->startTransaction();
             try {
                 self::schedule($settings['interval'] * 60, soon: true);

@@ -281,6 +281,9 @@ namespace {
         check(Agent::isActive() && count(CAgent::$rows) === 1, 'reactivation reuses the registered agent');
 
         $journal = \Chestnov\YaDiskBackup\Journal::class;
+        $checkArchive = ['chestnov_action' => 'check_archive', 'valid_session' => true];
+        check(str_contains(optionsPage($moduleDir, array_replace($checkArchive, ['valid_session' => false])), 'Сессия истекла')
+            && str_contains(optionsPage($moduleDir, $checkArchive), 'нет локальных файлов'), 'archive check requires a session and explains an empty backup directory');
         $probe = ['chestnov_action' => 'probe', 'folder' => '..', 'valid_session' => true];
         optionsPage($moduleDir, $probe + ['logging' => 'Y']);
         check(!Settings::read()['logging'] && !$journal::recent(), 'an unsaved checkbox cannot enable logging');
@@ -502,6 +505,111 @@ namespace {
         check(UploadJob::read()['state'] === 'error' && !$background->sent, 'changed destination releases pending job without uploading');
         $denied = uploadRequest($moduleDir, ['chestnov_upload' => 'start']);
         check(isset($denied['error']) && UploadJob::read()['state'] === 'error', 'upload endpoint rejects an invalid session');
+        $previousJob = UploadJob::read();
+        $html = optionsPage($moduleDir, $checkArchive);
+        check(str_contains($html, $small) && str_contains($html, 'самый большой том') && str_contains($html, 'доступны для чтения')
+            && UploadJob::read() === $previousJob, 'archive check reports readable volumes and leaves the queue untouched');
+        $savedSettings = \Bitrix\Main\Config\Option::get(Settings::ID, 'settings');
+        \Bitrix\Main\Config\Option::set(Settings::ID, 'settings', json_encode(array_replace(Settings::read(), ['logging' => true])));
+        $asyncDisk = new class extends MemoryDisk {
+            public bool $visible = false;
+            private ?Closure $remember = null;
+            public function trackUpload(?array $session, Closure $remember): void {
+                parent::trackUpload($session, $remember);
+                $this->remember = $remember;
+            }
+            public function upload(string $path, $stream, int $size, ?Closure $progress = null): void {
+                parent::upload($path, $stream, $size, $progress);
+                if (count($this->sent) === 1) {
+                    ($this->remember)(['path' => $path, 'acceptedAt' => time(), 'size' => $size, 'sha256' => $this->nodes[$path]['sha256']]);
+                    throw new \Chestnov\YaDiskBackup\UploadPending('Диск принял первый том (HTTP 202).');
+                }
+            }
+            public function info(string $path): array {
+                return !$this->visible && $path === ($this->sent[0] ?? null) ? [] : parent::info($path);
+            }
+        };
+        Agent::enqueue(Settings::read());
+        Agent::run($asyncDisk);
+        $publishing = UploadJob::read();
+        $view = UploadJob::view($publishing, true);
+        check($publishing['state'] === 'publishing' && $view['canCancel'] && $view['busy']
+            && str_contains($view['telemetry'], 'Проверка публикации') && $journal::recent()[0]['SEVERITY'] !== 'ERROR',
+            'HTTP 202 remains active, cancellable, and is logged as a publication wait');
+        Agent::run($asyncDisk);
+        check(UploadJob::read() === $publishing && str_contains(Agent::enqueue(Settings::read()), 'уже выполняется'),
+            'scheduled check and manual start cannot duplicate a pending publication');
+        $publishing['nextTry'] = 0;
+        UploadJob::save($publishing);
+        Agent::run($asyncDisk);
+        $publishing = UploadJob::read();
+        check($publishing['state'] === 'publishing' && count($asyncDisk->sent) === 1, 'a pending publication polls without a second upload');
+        $asyncDisk->visible = true;
+        $publishing['nextTry'] = 0;
+        UploadJob::save($publishing);
+        Agent::run($asyncDisk);
+        check(UploadJob::read()['state'] === 'done' && count(array_unique($asyncDisk->sent)) === 2 && count($asyncDisk->sent) === 2,
+            'agent continues to next volume and verifies the whole archive once publication is visible');
+        $patchDisk = new class extends MemoryDisk {
+            public bool $failPatch = true;
+            public function tag(string $path, array $properties): void {
+                if ($this->failPatch && isset($properties['chestnov_owner'])) {
+                    throw new RuntimeException('Temporary metadata failure', 503);
+                }
+                parent::tag($path, $properties);
+            }
+        };
+        Agent::enqueue(Settings::read());
+        Agent::run($patchDisk);
+        $failedPatch = UploadJob::read();
+        $receipt = $failedPatch['createdFolder'];
+        check($failedPatch['state'] === 'retry' && $receipt['resource_id'] === $patchDisk->info($receipt['path'])['resource_id'] && !$patchDisk->sent,
+            'folder identity is durable in the job before the first ownership PATCH');
+        Agent::cancel(UploadJob::id($failedPatch));
+        Agent::enqueue(Settings::read());
+        $patchDisk->failPatch = false;
+        Agent::run($patchDisk);
+        Agent::run($patchDisk);
+        check(UploadJob::read()['state'] === 'done' && dirname($patchDisk->sent[0]) === $receipt['path']
+            && $patchDisk->info($receipt['path'])['resource_id'] === $receipt['resource_id'],
+            'a manual restart restores the exact created folder for the same pinned copy');
+        $delayedFolder = new class extends MemoryDisk {
+            public bool $delayed = true;
+            public function info(string $path): array {
+                if ($this->delayed && isset($this->nodes[$path]) && substr_count($path, '/') === 1) {
+                    $this->delayed = false;
+                    return [];
+                }
+                return parent::info($path);
+            }
+        };
+        Agent::enqueue(Settings::read());
+        Agent::run($delayedFolder);
+        $retryFolder = UploadJob::read();
+        check($retryFolder['state'] === 'retry' && !$delayedFolder->sent && str_contains($retryFolder['message'], 'основной папки'),
+            'no volume PUT until the newly created root becomes visible');
+        $retryFolder['nextTry'] = 0;
+        UploadJob::save($retryFolder);
+        Agent::run($delayedFolder);
+        Agent::run($delayedFolder);
+        check(UploadJob::read()['state'] === 'done' && count($delayedFolder->sent) === 2,
+            'agent resumes normally once Disk confirms the root folder');
+        Agent::enqueue(Settings::read());
+        Agent::run(new class extends MemoryDisk {
+            public function upload(string $path, $stream, int $size, ?Closure $progress = null): void {
+                throw new Error('Undefined constant "CURLOPT_TEST_MISSING"');
+            }
+        });
+        $failed = UploadJob::read();
+        $entries = $journal::recent();
+        check($failed['state'] === 'error' && $failed['bytes'] === 0 && str_contains($failed['message'], 'Выгрузка тома 1 из 2')
+            && str_contains($failed['message'], 'CURLOPT_TEST_MISSING') && str_contains($failed['message'], PHP_SAPI)
+            && $entries[0]['DESCRIPTION'] === $failed['message'] && str_contains($entries[1]['DESCRIPTION'], 'самый большой том'),
+            'zero-byte PHP failure records the archive summary, volume, cause and agent environment');
+        $secretError = $journal::failure('Передача', new RuntimeException('https://example.test/secret?token=' . $token));
+        check(str_contains($secretError, 'RuntimeException') && !str_contains($secretError, $token) && !str_contains($secretError, 'https://'),
+            'unknown third-party exceptions expose their type and source without copying credentials');
+        \Bitrix\Main\Config\Option::set(Settings::ID, 'settings', $savedSettings);
         $queued = uploadRequest($moduleDir, ['chestnov_upload' => 'start', 'valid_session' => true]);
         check($queued['upload']['busy'] && $queued['upload']['state'] === 'queued', 'start endpoint returns queued state immediately');
         check(UploadJob::read()['state'] === 'queued' && !$background->sent
@@ -527,6 +635,7 @@ namespace {
         $retry = UploadJob::read();
         check(str_contains(UploadJob::view($retry, true)['telemetry'], 'Следующая попытка'), 'retry status shows the scheduled retry time');
         check($retry['state'] === 'retry' && $retry['archive'] === $small && $GLOBALS['pPERIOD'] === 30, 'network failure schedules the same archive for retry');
+        check(str_contains($retry['message'], 'Выгрузка тома 2 из 2'), 'retry diagnostics identify the affected volume');
         $background->interrupt = false;
         Agent::run($background);
         check(count($background->sent) === 1 && UploadJob::read() === $retry, 'early hit respects retry delay');

@@ -14,19 +14,56 @@ final class Journal
 
     public static function record(string $operation, string $message, bool $error = false): void
     {
-        if (!Settings::read()['logging']) {
-            return;
-        }
         try {
+            if (!Settings::read()['logging']) {
+                return;
+            }
             $logger = new EventLogger(Settings::ID, self::EVENT, static fn() => [
                 'ITEM_ID' => $operation,
                 'DESCRIPTION' => $message,
             ]);
             $logger->log($error ? 'error' : 'info', $message);
-        } catch (\Exception) {
+        } catch (\Throwable) {
             // Сбой необязательного журнала не должен прерывать передачу или менять её результат.
-            error_log(Settings::ID . ': не удалось записать событие в журнал Битрикса.');
+            if (function_exists('error_log')) {
+                error_log(Settings::ID . ': не удалось записать событие в журнал Битрикса.');
+            }
         }
+    }
+
+    public static function failure(string $stage, \Throwable $error): string
+    {
+        $type = get_debug_type($error);
+        $origin = basename($error->getFile()) . ', строка ' . $error->getLine();
+        $detail = '';
+        $message = $error->getMessage();
+        // Произвольные исключения могут содержать SQL, токен или адрес загрузки с подписью.
+        if (dirname($error->getFile()) === __DIR__
+            && in_array($type, [\RuntimeException::class, \InvalidArgumentException::class, \UnexpectedValueException::class, FolderNotReady::class], true)) {
+            $detail = $message;
+        } elseif ($error instanceof \JsonException) {
+            $detail = 'Ошибка обработки JSON, код ' . (int)$error->getCode() . '.';
+        } elseif ($error instanceof \Bitrix\Main\DB\SqlQueryException) {
+            $detail = 'Не удалось выполнить запрос к базе данных Битрикса.';
+            if (preg_match('/Mysql query error:\s*\((\d{1,5})\)/i', $message, $match)) {
+                $detail .= ' Код MySQL ' . $match[1] . '.';
+            }
+        } elseif ($error instanceof \TypeError && preg_match(
+            '~^([\w\\\\:]+)\(\): Argument #(\d+) \(\$\w+\) must be of type ([\w\\\\|?&]+), ([\w\\\\]+) given~', $message, $match
+        )) {
+            $detail = "$match[1](), аргумент $match[2]: ожидается $match[3], получен $match[4].";
+        } elseif ($error instanceof \TypeError && preg_match(
+            '~^([\w\\\\:]+)\(\): Return value must be of type ([\w\\\\|?&]+), ([\w\\\\]+) returned$~D', $message, $match
+        )) {
+            $detail = "$match[1](): ожидается результат $match[2], получен $match[3].";
+        } elseif ($error instanceof \Error && preg_match(
+            '~^(?:Call to undefined (?:function|method) [\w\\\\:]+\(\)|(?:Class|Interface|Trait) "[\w\\\\]+" not found|Undefined constant "[\w\\\\:]+")$~D', $message
+        )) {
+            $detail = $message . '.';
+        } elseif ($error instanceof \ErrorException && str_contains($message, 'Permission denied')) {
+            $detail = 'PHP отказал в доступе. Проверьте права пользователя, от которого выполняется операция.';
+        }
+        return "Этап «{$stage}». " . ($detail === '' ? '' : $detail . ' ') . "[$type, $origin]";
     }
 
     public static function recent(): array
